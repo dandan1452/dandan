@@ -29,14 +29,10 @@ node -v
 cargo -V
 echo.
 
-echo [2/4] 正在使用 npm ci 严格按照 package-lock.json 安装依赖并生成桌面图标资源...
-if exist "package-lock.json" (
-    call npm ci
-) else (
-    call npm install
-)
+echo [2/4] 正在安装前端依赖（含 Windows 原生二进制包）并生成桌面图标资源...
+call npm install --include=optional
 if %errorlevel% neq 0 (
-    echo [错误] npm ci 依赖安装失败！
+    echo [错误] npm install --include=optional 依赖安装失败！
     pause
     exit /b 1
 )

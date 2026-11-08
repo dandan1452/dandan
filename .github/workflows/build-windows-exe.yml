@@ -34,9 +34,9 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
-      - name: 6. Install Frontend Dependencies (npm ci) & Generate Icons
+      - name: 6. Install Frontend Dependencies & Generate Icons
         run: |
-          npm ci
+          npm install --include=optional
           node scripts/generate-pwa-icons.mjs
 
       - name: 7. Run Full Automated Unit Tests, Lint & Frontend Build

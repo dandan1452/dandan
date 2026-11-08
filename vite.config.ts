@@ -2,7 +2,10 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'node:fs';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {defineConfig, Plugin} from 'vite';
+
+const projectRootDir = fileURLToPath(new URL('.', import.meta.url));
 
 function pwaPrecacheManifestPlugin(): Plugin {
   let outDir = 'dist';
@@ -55,7 +58,7 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss(), pwaPrecacheManifestPlugin()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(projectRootDir, '.'),
       },
     },
     server: {

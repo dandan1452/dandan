@@ -1124,8 +1124,9 @@ test('15. Tauri 桌面环境识别、Tauri 工程配置文件与 Windows .ico �
 
   const workflowContent = fs.readFileSync(workflowPath, 'utf8');
   assert.ok(
-    workflowContent.includes('npm ci'),
-    '.github/workflows/build-windows-exe.yml 必须包含 npm ci'
+    workflowContent.includes('npm install') ||
+      workflowContent.includes('npm ci'),
+    '.github/workflows/build-windows-exe.yml 必须包含 npm install 或 npm ci'
   );
   assert.ok(
     workflowContent.includes('package-lock.json'),
