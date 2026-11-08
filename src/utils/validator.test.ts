@@ -1113,13 +1113,33 @@ test('15. Tauri 桌面环境识别、Tauri 工程配置文件与 Windows .ico �
     true,
     '项目根目录下必须存在 package-lock.json'
   );
-  const lockJson = JSON.parse(fs.readFileSync(packageLockPath, 'utf8'));
+  const rawLockText = fs.readFileSync(packageLockPath, 'utf8');
+  const lockJson = JSON.parse(rawLockText);
   assert.equal(lockJson.name, 'ecommerce-aftersales-evidence-organizer');
   assert.equal(lockJson.version, '0.2.2');
   assert.ok(
     typeof lockJson.lockfileVersion === 'number' &&
       lockJson.lockfileVersion >= 2,
     'package-lock.json lockfileVersion 必须 >= 2'
+  );
+  assert.ok(
+    rawLockText.includes('win32-x64'),
+    'package-lock.json 必须包含跨平台 win32-x64 原生可选依赖条目，严禁仅含 Linux 单平台绑定'
+  );
+  assert.ok(
+    Boolean(
+      lockJson.packages?.['node_modules/@rolldown/binding-win32-x64-msvc']
+        ?.resolved
+    ) &&
+      Boolean(
+        lockJson.packages?.['node_modules/@tailwindcss/oxide-win32-x64-msvc']
+          ?.resolved
+      ) &&
+      Boolean(
+        lockJson.packages?.['node_modules/lightningcss-win32-x64-msvc']
+          ?.resolved
+      ),
+    'package-lock.json 必须包含 @rolldown/binding-win32-x64-msvc、@tailwindcss/oxide-win32-x64-msvc 与 lightningcss-win32-x64-msvc 的完整公网 resolved 地址'
   );
 
   const workflowContent = fs.readFileSync(workflowPath, 'utf8');

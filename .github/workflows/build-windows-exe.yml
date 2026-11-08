@@ -34,16 +34,39 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
-      - name: 6. Install Frontend Dependencies & Generate Icons
+      - name: 6. Install Frontend Dependencies, Verify win32-x64 Native Bindings & Generate Icons
         run: |
-          npm install --include=optional
+          npm install --include=optional --force
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { execSync } = require('node:child_process');
+            const requiredBindings = [
+              '@rolldown/binding-win32-x64-msvc',
+              '@tailwindcss/oxide-win32-x64-msvc',
+              'lightningcss-win32-x64-msvc',
+              '@esbuild/win32-x64'
+            ];
+            const missing = requiredBindings.filter(
+              (pkg) => !fs.existsSync(path.join(process.cwd(), 'node_modules', pkg))
+            );
+            if (missing.length > 0) {
+              console.log('Self-healing missing win32-x64 native bindings:', missing.join(', '));
+              execSync('npm install --no-save --force ' + missing.join(' '), { stdio: 'inherit' });
+            }
+            for (const pkg of requiredBindings) {
+              const exists = fs.existsSync(path.join(process.cwd(), 'node_modules', pkg));
+              console.log('[Native Binding Check]', pkg, exists ? 'OK' : 'MISSING');
+              if (!exists) process.exit(1);
+            }
+          "
           node scripts/generate-pwa-icons.mjs
 
       - name: 7. Run Full Automated Unit Tests, Lint & Frontend Build
         run: |
           npm test
           npm run lint
-          npm run build
+          node ./node_modules/vite/bin/vite.js build
 
       - name: 8. Build Windows NSIS Installer (.exe)
         run: |
