@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#1E3A8A" />
+  <rect x="36" y="36" width="440" height="440" rx="72" fill="#0F2942" stroke="#3B82F6" stroke-width="6" stroke-opacity="0.45" />
+  <!-- 白色卷宗文件夹底座 -->
+  <path d="M112 148C112 134.745 122.745 124 136 124H216L244 156H376C389.255 156 400 166.745 400 180V364C400 377.255 389.255 388 376 388H136C122.745 388 112 377.255 112 364V148Z" fill="#EFF6FF" />
+  <!-- 内部清单卡片 -->
+  <rect x="144" y="184" width="224" height="176" rx="14" fill="#FFFFFF" stroke="#93C5FD" stroke-width="4" />
+  <!-- 清单核对横线与勾号 -->
+  <path d="M168 228L182 242L206 216" stroke="#1D4ED8" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <rect x="224" y="222" width="116" height="12" rx="6" fill="#1E3A8A" />
+  <path d="M168 278L182 292L206 266" stroke="#1D4ED8" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <rect x="224" y="272" width="116" height="12" rx="6" fill="#1E3A8A" />
+  <path d="M168 328L182 342L206 316" stroke="#059669" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+  <rect x="224" y="322" width="88" height="12" rx="6" fill="#059669" />
+</svg>

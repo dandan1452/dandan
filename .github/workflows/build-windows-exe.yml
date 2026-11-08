@@ -1,0 +1,71 @@
+name: Build Windows Desktop Installer (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows-nsis:
+    name: Build Windows x64 NSIS Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: 3. Setup Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 4. Ensure src-tauri/Cargo.lock Exists
+        run: |
+          cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
+
+      - name: 5. Cache Rust Cargo Registry & Target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: 6. Install Frontend Dependencies (npm ci) & Generate Icons
+        run: |
+          npm ci
+          node scripts/generate-pwa-icons.mjs
+
+      - name: 7. Run Full Automated Unit Tests, Lint & Frontend Build
+        run: |
+          npm test
+          npm run lint
+          npm run build
+
+      - name: 8. Build Windows NSIS Installer (.exe)
+        run: |
+          npx tauri build --bundles nsis
+
+      - name: 9. Compute SHA-256 Checksum for Windows Installer (.exe)
+        shell: pwsh
+        run: |
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $line = "$hash  $($_.Name)"
+            Write-Host "Generated Installer SHA-256: $line"
+            $line | Out-File -FilePath "$nsisDir/SHA256SUMS.txt" -Append -Encoding utf8
+          }
+
+      - name: 10. Upload Windows .exe Installer, SHA256SUMS & Cargo.lock Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Installer-V0.2.2-x64-NSIS
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+            src-tauri/Cargo.lock
+          if-no-files-found: error
