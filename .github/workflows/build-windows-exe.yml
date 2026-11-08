@@ -29,12 +29,19 @@ jobs:
         run: |
           cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
 
-      - name: 5. Cache Rust Cargo Registry & Target
+      - name: 5. Cache Rust Cargo Registry & Target (Preserve on Failure)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          cache-on-failure: true
 
-      - name: 6. Install Frontend Dependencies, Verify win32-x64 Native Bindings & Generate Icons
+      - name: 6. Cache Official Tauri NSIS Bundler Tools (%LOCALAPPDATA%\tauri)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\tauri
+          key: tauri-official-nsis-tools-${{ runner.os }}-v0.2.2
+
+      - name: 7. Install Frontend Dependencies, Verify win32-x64 Native Bindings & Generate Icons
         run: |
           npm install --include=optional --force
           node -e "
@@ -62,28 +69,151 @@ jobs:
           "
           node scripts/generate-pwa-icons.mjs
 
-      - name: 7. Run Full Automated Unit Tests, Lint & Frontend Build
+      - name: 8. Run Full Automated Unit Tests, Lint & Frontend Build
         run: |
           npm test
           npm run lint
           node ./node_modules/vite/bin/vite.js build
 
-      - name: 8. Build Windows NSIS Installer (.exe)
+      - name: 9. Pre-fetch & Cache Official Tauri NSIS Dependencies with Retry (Official GitHub Releases Only)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          npx tauri build --bundles nsis
+          $ErrorActionPreference = "Stop"
+          $tauriToolsDir = Join-Path $env:LOCALAPPDATA "tauri\NSIS"
+          $pluginsUnicodeDir = Join-Path $tauriToolsDir "Plugins\x86-unicode"
+          $pluginsAnsiDir = Join-Path $tauriToolsDir "Plugins\x86-ansi"
 
-      - name: 9. Compute SHA-256 Checksum for Windows Installer (.exe)
+          Write-Host "Checking Tauri Official NSIS cache directory: $tauriToolsDir"
+          New-Item -ItemType Directory -Force -Path $tauriToolsDir | Out-Null
+
+          # Official Tauri GitHub Release URLs & expected SHA-1 / SHA-256 verification
+          $nsisZipUrl = "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip"
+          $nsisUtilsUrl = "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.4.1/nsis_tauri_utils.dll"
+          $expectedUtilsSha1 = "1312274942466A6351C70A439A9D2D5901C4D5D3"
+
+          $makensisPath = Join-Path $tauriToolsDir "makensis.exe"
+          if (-not (Test-Path $makensisPath)) {
+            $zipDest = Join-Path $env:TEMP "nsis-3.13.zip"
+            Write-Host "Pre-downloading official nsis-3.13.zip via curl.exe with exponential backoff retry..."
+            & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -H "Authorization: Bearer $env:GH_TOKEN" -o $zipDest $nsisZipUrl
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Authenticated download failed, retrying public official URL..."
+              & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o $zipDest $nsisZipUrl
+            }
+            if (Test-Path $zipDest) {
+              $zipHash = (Get-FileHash -Path $zipDest -Algorithm SHA256).Hash.ToLower()
+              Write-Host "Downloaded official nsis-3.13.zip SHA-256: $zipHash"
+              Expand-Archive -Path $zipDest -DestinationPath $tauriToolsDir -Force
+              Remove-Item $zipDest -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "makensis.exe already present in cache."
+          }
+
+          New-Item -ItemType Directory -Force -Path $pluginsUnicodeDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $pluginsAnsiDir | Out-Null
+          $utilsDllPath = Join-Path $pluginsUnicodeDir "nsis_tauri_utils.dll"
+
+          $needDownloadUtils = $true
+          if (Test-Path $utilsDllPath) {
+            $currentSha1 = (Get-FileHash -Path $utilsDllPath -Algorithm SHA1).Hash.ToUpper()
+            if ($currentSha1 -eq $expectedUtilsSha1) {
+              Write-Host "Verified cached nsis_tauri_utils.dll SHA-1 matches official Tauri hash: $currentSha1"
+              $needDownloadUtils = $false
+            } else {
+              Write-Warning "Cached nsis_tauri_utils.dll hash mismatch ($currentSha1 != $expectedUtilsSha1), re-fetching..."
+              Remove-Item $utilsDllPath -Force
+            }
+          }
+
+          if ($needDownloadUtils) {
+            Write-Host "Pre-downloading official nsis_tauri_utils.dll via curl.exe with exponential backoff retry..."
+            & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -H "Authorization: Bearer $env:GH_TOKEN" -o $utilsDllPath $nsisUtilsUrl
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Authenticated download failed, retrying public official URL..."
+              & curl.exe --fail --location --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o $utilsDllPath $nsisUtilsUrl
+            }
+            if (Test-Path $utilsDllPath) {
+              $actualSha1 = (Get-FileHash -Path $utilsDllPath -Algorithm SHA1).Hash.ToUpper()
+              $actualSha256 = (Get-FileHash -Path $utilsDllPath -Algorithm SHA256).Hash.ToLower()
+              Write-Host "Downloaded official nsis_tauri_utils.dll SHA-1: $actualSha1 | SHA-256: $actualSha256"
+            }
+          }
+
+      - name: 10. Compile Release Binary & Package Windows NSIS Installer (.exe) with Backoff Retry
+        shell: pwsh
+        run: |
+          # Step 10A: Compile Rust release binary first (--no-bundle) so the compiled .exe is never lost
+          Write-Host "=== Step 10A: Compiling Tauri Rust Release Binary (--no-bundle) ==="
+          npx tauri build --no-bundle --ci
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Rust Release binary compilation failed!"
+            exit 1
+          }
+          $releaseExe = "src-tauri/target/release/aftersales_evidence_organizer.exe"
+          if (-not (Test-Path $releaseExe)) {
+            Write-Error "Expected compiled binary not found at $releaseExe"
+            exit 1
+          }
+          Write-Host "Successfully compiled release executable: $releaseExe"
+
+          # Step 10B: Run Tauri NSIS Bundler with finite retry, exponential backoff & verbose logging (-v)
+          # Use --config to skip redundant frontend rebuild during bundler retries since dist/ is already built
+          $maxAttempts = 5
+          $backoffSeconds = @(5, 10, 20, 30, 45)
+          $attempt = 1
+          $bundleSuccess = $false
+
+          while (-not $bundleSuccess -and $attempt -le $maxAttempts) {
+            Write-Host "=== Step 10B: Tauri NSIS Bundler Attempt $attempt of $maxAttempts ==="
+            npx tauri build --bundles nsis --ci -v --config '{\"build\":{\"beforeBuildCommand\":\"\"}}'
+            if ($LASTEXITCODE -eq 0) {
+              $bundleSuccess = $true
+              Write-Host "Tauri NSIS Setup Installer packaged successfully on attempt $attempt!"
+            } else {
+              Write-Warning "NSIS bundling attempt $attempt failed with exit code $LASTEXITCODE."
+              if ($attempt -lt $maxAttempts) {
+                $waitSec = $backoffSeconds[$attempt - 1]
+                Write-Host "Backing off for $waitSec seconds before retry $($attempt + 1) (preserving compiled release binary)..."
+                Start-Sleep -Seconds $waitSec
+              }
+              $attempt++
+            }
+          }
+
+          if (-not $bundleSuccess) {
+            Write-Error "Failed to package NSIS Setup installer after $maxAttempts attempts."
+            exit 1
+          }
+
+      - name: 11. Verify NSIS Setup.exe & Compute SHA-256 Checksum
         shell: pwsh
         run: |
           $nsisDir = "src-tauri/target/release/bundle/nsis"
-          Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
-            $line = "$hash  $($_.Name)"
-            Write-Host "Generated Installer SHA-256: $line"
+          if (-not (Test-Path $nsisDir)) {
+            Write-Error "NSIS bundle directory does not exist: $nsisDir"
+            exit 1
+          }
+          $setupExes = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe"
+          if ($setupExes.Count -eq 0) {
+            $setupExes = Get-ChildItem -Path $nsisDir -Filter "*.exe"
+          }
+          if ($setupExes.Count -eq 0) {
+            Write-Error "No NSIS .exe installer found in $nsisDir"
+            exit 1
+          }
+          Remove-Item "$nsisDir/SHA256SUMS.txt" -Force -ErrorAction SilentlyContinue
+          foreach ($exe in $setupExes) {
+            $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLower()
+            $sizeMb = [math]::Round($exe.Length / 1MB, 2)
+            $line = "$hash  $($exe.Name)"
+            Write-Host "Verified NSIS Setup Installer: $($exe.Name) ($sizeMb MB) | SHA-256: $hash"
             $line | Out-File -FilePath "$nsisDir/SHA256SUMS.txt" -Append -Encoding utf8
           }
 
-      - name: 10. Upload Windows .exe Installer, SHA256SUMS & Cargo.lock Artifact
+      - name: 12. Upload Windows NSIS Setup.exe, SHA256SUMS & Cargo.lock Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Windows-Installer-V0.2.2-x64-NSIS

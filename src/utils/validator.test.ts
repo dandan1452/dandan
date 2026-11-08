@@ -1152,6 +1152,20 @@ test('15. Tauri 桌面环境识别、Tauri 工程配置文件与 Windows .ico �
     workflowContent.includes('package-lock.json'),
     '.github/workflows/build-windows-exe.yml 必须包含 package-lock.json'
   );
+  assert.ok(
+    workflowContent.includes('cache-on-failure: true'),
+    '.github/workflows/build-windows-exe.yml 必须包含 cache-on-failure: true 保护已编译的 Rust Release 产物'
+  );
+  assert.ok(
+    workflowContent.includes('nsis_tauri_utils.dll') &&
+      workflowContent.includes('nsis-3.13.zip'),
+    '.github/workflows/build-windows-exe.yml 必须包含 nsis_tauri_utils.dll 与 nsis-3.13.zip 官方预取与重试机制'
+  );
+  assert.ok(
+    workflowContent.includes('--bundles nsis') &&
+      workflowContent.includes('backoffSeconds'),
+    '.github/workflows/build-windows-exe.yml 必须包含 --bundles nsis 与指数退避重试逻辑'
+  );
 });
 
 
