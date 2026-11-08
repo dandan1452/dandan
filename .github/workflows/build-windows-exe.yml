@@ -160,7 +160,6 @@ jobs:
           Write-Host "Successfully compiled release executable: $releaseExe"
 
           # Step 10B: Run Tauri NSIS Bundler with finite retry, exponential backoff & verbose logging (-v)
-          # Use --config to skip redundant frontend rebuild during bundler retries since dist/ is already built
           $maxAttempts = 5
           $backoffSeconds = @(5, 10, 20, 30, 45)
           $attempt = 1
@@ -168,7 +167,7 @@ jobs:
 
           while (-not $bundleSuccess -and $attempt -le $maxAttempts) {
             Write-Host "=== Step 10B: Tauri NSIS Bundler Attempt $attempt of $maxAttempts ==="
-            npx tauri build --bundles nsis --ci -v --config '{\"build\":{\"beforeBuildCommand\":\"\"}}'
+            npx tauri build --bundles nsis --ci -v
             if ($LASTEXITCODE -eq 0) {
               $bundleSuccess = $true
               Write-Host "Tauri NSIS Setup Installer packaged successfully on attempt $attempt!"
