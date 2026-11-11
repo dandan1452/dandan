@@ -1,87 +1,73 @@
 const CACHE_PREFIX = 'evidence-organizer-';
-const CACHE_VERSION = 'v0.2.2';
-const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
-const PRECACHE_ASSETS = [/* __PRECACHE_MANIFEST__ */];
+const CACHE_VERSION = 'v0.3.3';
+const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 
-const DEFAULT_FALLBACK_ASSETS = [
+const PRECACHE_URLS = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
-  '/icons/icon.svg',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
+  '/icons/icon-192.svg',
+  '/icons/icon-512.svg',
 ];
 
-function getDedupedPrecacheList() {
-  const merged = new Set([...DEFAULT_FALLBACK_ASSETS, ...PRECACHE_ASSETS]);
-  return Array.from(merged);
+/**
+ * 判断某个路径是否属于 Vite 开发环境内部路径或源码模块路径
+ * 开发模式下（/src/*, /@vite/*, /node_modules/* 等）不应写入长期离线缓存
+ */
+function isDevOrInternalPath(pathname) {
+  return (
+    pathname.startsWith('/src/') ||
+    pathname.startsWith('/@') ||
+    pathname.startsWith('/node_modules/') ||
+    pathname.includes('__vite')
+  );
 }
 
-const PRECACHE_SET = new Set(getDedupedPrecacheList());
-
 /**
- * 严格收敛同源 GET 缓存范围（排除开发期源码与非静态资源路径）
+ * 判断某个 pathname 是否允许在运行时写入 Service Worker 缓存
+ * 仅缓存构建后的静态资源（/assets/*、/icons/*、/manifest.webmanifest 等）
  */
-function shouldCacheSameOriginAsset(pathname) {
-  const cleanPath = (pathname || '').trim();
-  if (!cleanPath.startsWith('/')) {
+function shouldCacheAssetPath(pathname) {
+  if (!pathname || isDevOrInternalPath(pathname)) {
     return false;
   }
-
-  if (
-    cleanPath.startsWith('/@') ||
-    cleanPath.startsWith('/src/') ||
-    cleanPath.startsWith('/node_modules/') ||
-    cleanPath.includes('__vite') ||
-    cleanPath.endsWith('.map') ||
-    cleanPath.endsWith('.ts') ||
-    cleanPath.endsWith('.tsx')
-  ) {
-    return false;
-  }
-
-  if (
-    cleanPath === '/' ||
-    cleanPath === '/index.html' ||
-    cleanPath === '/manifest.webmanifest' ||
-    cleanPath.startsWith('/assets/') ||
-    cleanPath.startsWith('/icons/') ||
-    PRECACHE_SET.has(cleanPath)
-  ) {
-    return true;
-  }
-
-  return false;
+  return (
+    pathname === '/' ||
+    pathname === '/index.html' ||
+    pathname === '/manifest.webmanifest' ||
+    pathname.startsWith('/assets/') ||
+    pathname.startsWith('/icons/') ||
+    pathname.endsWith('.js') ||
+    pathname.endsWith('.css') ||
+    pathname.endsWith('.svg') ||
+    pathname.endsWith('.png') ||
+    pathname.endsWith('.ico') ||
+    pathname.endsWith('.woff2')
+  );
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(getDedupedPrecacheList());
-    })
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
-});
-
-self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
-  }
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((cacheNames) =>
+      .then((keys) =>
         Promise.all(
-          cacheNames.map((name) => {
-            // 修复 2：仅删除以 'evidence-organizer-' 开头且不等于当前 CACHE_NAME 的旧版本缓存桶，保留同源其他应用缓存
-            if (name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME) {
-              return caches.delete(name);
-            }
-            return Promise.resolve(false);
-          })
+          // 仅清理以 CACHE_PREFIX ('evidence-organizer-') 开头且不等于当前版本 CACHE_NAME 的旧缓存桶
+          // 严禁误删同源下其他应用或组件的缓存
+          keys
+            .filter(
+              (key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME
+            )
+            .map((key) => caches.delete(key))
         )
       )
       .then(() => self.clients.claim())
@@ -90,58 +76,70 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-
-  // 仅拦截同源 GET 请求
   if (request.method !== 'GET') {
     return;
   }
 
-  let url;
-  try {
-    url = new URL(request.url);
-  } catch {
-    return;
-  }
-
+  const url = new URL(request.url);
   if (url.origin !== self.location.origin) {
     return;
   }
 
-  // 修复 3：非白名单内的同源请求直接走浏览器原生网络请求，绝不写入 Cache Storage
-  if (request.mode !== 'navigate' && !shouldCacheSameOriginAsset(url.pathname)) {
+  // 开发环境源码路径（/src/*, /@vite/*, /node_modules/*）直接走网络，不拦截入缓存
+  if (isDevOrInternalPath(url.pathname)) {
     return;
   }
 
-  // Network-First with Cache Fallback（优先尝试网络获取最新并更新缓存，断网离线时立即回退返回 Cache 中的资源，导航请求离线兜底返回 /index.html）
-  event.respondWith(
-    fetch(request)
-      .then((networkResponse) => {
-        if (
-          networkResponse &&
-          networkResponse.status === 200 &&
-          networkResponse.type === 'basic' &&
-          shouldCacheSameOriginAsset(url.pathname)
-        ) {
-          const cloned = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(request, cloned);
-          });
-        }
-        return networkResponse;
-      })
-      .catch(async () => {
-        const cachedResponse = await caches.match(request);
-        if (cachedResponse) {
-          return cachedResponse;
-        }
-        if (request.mode === 'navigate') {
-          const fallbackHtml =
-            (await caches.match('/index.html')) || (await caches.match('/'));
-          if (fallbackHtml) {
-            return fallbackHtml;
+  // 页面导航请求：网络优先，离线回退至缓存的 /index.html
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put('/index.html', copy);
+            });
           }
-        }
-        throw new Error('Offline and no cached asset available for: ' + request.url);
-      })
+          return response;
+        })
+        .catch(async () => {
+          const cachedIndex = await caches.match('/index.html');
+          if (cachedIndex) return cachedIndex;
+          const cachedRoot = await caches.match('/');
+          return (
+            cachedRoot ||
+            new Response('Offline - 本地离线页面暂未就绪，请联网刷新一次后即可永久离线使用。', {
+              status: 503,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            })
+          );
+        })
+    );
+    return;
+  }
+
+  // 构建静态资源（JS / CSS / SVG / 图标 / manifest）：缓存优先 + 后台更新 (Stale-While-Revalidate)
+  event.respondWith(
+    caches.match(request).then((cachedResponse) => {
+      const networkFetch = fetch(request)
+        .then((networkResponse) => {
+          if (
+            networkResponse &&
+            networkResponse.status === 200 &&
+            networkResponse.type === 'basic' &&
+            shouldCacheAssetPath(url.pathname)
+          ) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(request, copy);
+            });
+          }
+          return networkResponse;
+        })
+        .catch(() => cachedResponse);
+
+      return cachedResponse || networkFetch;
+    })
   );
 });

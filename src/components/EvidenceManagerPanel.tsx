@@ -9,20 +9,26 @@ import {
   AlertCircle,
   AlertTriangle,
   Eye,
+  Play,
+  Film,
+  Image as ImageIcon,
   X,
   FileCheck2,
   ChevronRight,
   ChevronDown,
 } from 'lucide-react';
 import {
-  EVIDENCE_CATEGORIES,
-  EvidenceCategory,
+  EVIDENCE_TAG_PRESETS,
   EvidenceItem,
   ValidationResult,
 } from '../types/evidence';
 import {
   formatDisplaySha256,
   formatExactBytes,
+  formatReadableBytesWithExact,
+  formatVideoDuration,
+  MAGIC_BYTES_BOUNDARY_DECLARATION_TEXT,
+  mapEvidenceTagToLegacyCategory,
   parseTimestampMs,
 } from '../utils/validator';
 
@@ -61,6 +67,9 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
   const [expandedMetaIds, setExpandedMetaIds] = useState<
     Record<string, boolean>
   >({});
+
+  const imageCount = items.filter((i) => i.mediaType !== 'video').length;
+  const videoCount = items.filter((i) => i.mediaType === 'video').length;
 
   const toggleMetaExpand = (id: string) => {
     setExpandedMetaIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -106,14 +115,21 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
       {/* Header & Batch Ordering Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 mb-5 border-b border-slate-100">
         <div>
-          <h2
-            id="heading-evidence-manager"
-            className="text-base font-semibold text-slate-900"
-          >
-            02. 凭证图片管理与排序（共 {items.length} 份）
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2
+              id="heading-evidence-manager"
+              className="text-base font-semibold text-slate-900"
+            >
+              02. 举证凭证（图片 / 视频）管理与排序（共 {items.length} 份）
+            </h2>
+            {items.length > 0 && (
+              <span className="px-2 py-0.5 text-xs font-mono bg-slate-100 text-slate-700 border border-slate-200 rounded-md">
+                图片 {imageCount} 张 · 视频 {videoCount} 个
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            原图字节级无损保存并计算 SHA-256 指纹，支持拖拽上传或按 Ctrl+V 直接粘贴截图。
+            原图与视频原件字节级无损保存并计算 SHA-256 指纹，支持拖拽上传或按 Ctrl+V 直接粘贴截图。
           </p>
         </div>
 
@@ -125,7 +141,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Hash className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>一键重新编号 (E01..En)</span>
+            <span>一键重新编号 (001..N)</span>
           </button>
 
           <button
@@ -170,7 +186,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
         </div>
       )}
 
-      {/* Modernized Dropzone */}
+      {/* Modernized Multimedia Dropzone */}
       <div
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -187,7 +203,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
           id="file-upload-input"
           type="file"
           multiple
-          accept=".jpg,.jpeg,.png,.webp,.gif,.bmp"
+          accept=".jpg,.jpeg,.png,.webp,.gif,.bmp,.mp4,.mov,.webm,image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               onUploadFiles(e.target.files);
@@ -204,10 +220,13 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
             </div>
             <div>
               <p className="text-sm font-medium text-slate-900">
-                点击选择图片、拖拽原图至此，或直接按 Ctrl+V 粘贴截图
+                点击选择图片或视频、拖拽原件至此，或直接按 Ctrl+V 粘贴截图
               </p>
               <p className="text-xs text-slate-500 mt-0.5">
-                支持 JPG / PNG / WebP / GIF / BMP · 单张 ≤ 20MB · 100% 原始字节无损读取
+                支持图片 JPG / PNG / WebP（单张 ≤ 20MB）与视频 MP4 / MOV / WebM（单个 ≤ 200MB）· 流式直写累计 ≤ 500MB（普通浏览器内存降级模式建议 ≤ 200MB）· 100% 原始字节无损归档
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {MAGIC_BYTES_BOUNDARY_DECLARATION_TEXT}
               </p>
             </div>
           </div>
@@ -219,7 +238,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
             }}
             className="px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-2xs"
           >
-            选择本地图片文件
+            选择本地图片 / 视频
           </button>
         </div>
       </div>
@@ -228,10 +247,10 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
       {items.length === 0 ? (
         <div className="border border-slate-200/80 rounded-xl p-8 text-center bg-slate-50/50">
           <p className="text-sm font-medium text-slate-700">
-            暂无举证凭证文件
+            暂无举证凭证文件（支持图片与视频混合整理）
           </p>
           <p className="text-xs text-slate-500 mt-1 max-w-lg mx-auto">
-            点击上方区域选择本地凭证图片、直接按 Ctrl+V 粘贴剪贴板截图，或在顶部导航栏打开「示例与工具」加载内置测试案例。
+            点击上方区域选择本地凭证图片或开箱/打包视频、直接按 Ctrl+V 粘贴剪贴板截图，或在顶部导航栏打开「示例与工具」加载内置测试案例。
           </p>
         </div>
       ) : (
@@ -251,7 +270,18 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
               !item.timestamp.trim() ||
               parseTimestampMs(item.timestamp) === null;
             const isMetaExpanded = Boolean(expandedMetaIds[item.id]);
-            const kbSize = (item.byteSize / 1024).toFixed(1);
+            const isVideo = item.mediaType === 'video';
+            const formatBadgeText =
+              item.fileFormat || (isVideo ? 'MP4' : 'PNG');
+            const durationText = isVideo
+              ? formatVideoDuration(item.durationSeconds)
+              : null;
+            const isTagMissing =
+              !item.evidenceTag || item.evidenceTag.trim() === '';
+            const readableSize =
+              item.byteSize >= 1024 * 1024
+                ? `${(item.byteSize / (1024 * 1024)).toFixed(2)} MB`
+                : `${(item.byteSize / 1024).toFixed(1)} KB`;
 
             return (
               <article
@@ -266,7 +296,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                     : 'border-slate-200 bg-white'
                 }`}
               >
-                {/* 卡片头部（Card Header）：左 编号输入框 + 标题输入框 + 分类下拉框；右 状态角标 + 上移/下移/删除 */}
+                {/* 卡片头部（Card Header）：左 编号输入框 + 11项证据类型标签下拉框 + 标题输入框；右 状态角标 + 上移/下移/删除 */}
                 <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 flex-1 min-w-[260px]">
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -283,10 +313,79 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                             evidenceCode: e.target.value,
                           })
                         }
-                        placeholder="E01"
+                        placeholder="001"
                         className="w-16 px-2 py-1 text-xs font-mono font-bold text-[#1E3A8A] bg-blue-50/80 border border-blue-200 rounded-md focus:outline-none focus:border-[#2563EB] focus:bg-white"
                       />
                     </div>
+
+                    {/* V0.3.0 11 项证据类型标签选择器（支持选择“其他”并保留“其他”或输入自定义标签文本） */}
+                    {(() => {
+                      const rawTag = item.evidenceTag ?? '';
+                      const nonOtherPresets = EVIDENCE_TAG_PRESETS.filter(
+                        (t) => t !== '其他'
+                      ) as readonly string[];
+                      const isCustomOrOther =
+                        rawTag !== '' && !nonOtherPresets.includes(rawTag);
+                      const selectTagValue =
+                        rawTag === ''
+                          ? ''
+                          : isCustomOrOther
+                          ? '其他'
+                          : rawTag;
+
+                      return (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <select
+                            id={`tag-${item.id}`}
+                            aria-label={`第 ${index + 1} 项证据类型标签`}
+                            value={selectTagValue}
+                            onChange={(e) => {
+                              const selectedTag = e.target.value;
+                              onUpdateItem(item.id, {
+                                evidenceTag: selectedTag,
+                                category:
+                                  mapEvidenceTagToLegacyCategory(selectedTag),
+                                migratedFromLegacy: false,
+                              });
+                            }}
+                            className={`w-40 shrink-0 px-2.5 py-1 text-xs font-medium rounded-md border focus:outline-none focus:ring-2 ${
+                              isTagMissing
+                                ? 'border-amber-400 bg-amber-50/60 text-amber-900 focus:border-amber-500 focus:ring-amber-500/15'
+                                : 'border-slate-300 bg-white text-slate-800 focus:border-[#2563EB] focus:ring-blue-500/15'
+                            }`}
+                          >
+                            <option value="">-- 请选择证据类型标签 * --</option>
+                            {EVIDENCE_TAG_PRESETS.map((tag) => (
+                              <option key={tag} value={tag}>
+                                {tag}
+                              </option>
+                            ))}
+                          </select>
+
+                          {isCustomOrOther && (
+                            <input
+                              id={`tag-custom-${item.id}`}
+                              type="text"
+                              aria-label={`第 ${index + 1} 项自定义证据类型标签`}
+                              value={rawTag === '其他' ? '' : rawTag}
+                              onChange={(e) => {
+                                const customVal = e.target.value;
+                                const nextTag =
+                                  customVal.trim() === '' ? '其他' : customVal;
+                                onUpdateItem(item.id, {
+                                  evidenceTag: nextTag,
+                                  category:
+                                    mapEvidenceTagToLegacyCategory(nextTag),
+                                  migratedFromLegacy: false,
+                                });
+                              }}
+                              placeholder="保留“其他”或输入自定义类型"
+                              className="w-40 px-2 py-1 text-xs text-slate-900 bg-white border border-blue-300 rounded-md focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-blue-500/15"
+                            />
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <input
                       id={`title-${item.id}`}
@@ -296,35 +395,35 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                       onChange={(e) =>
                         onUpdateItem(item.id, { title: e.target.value })
                       }
-                      placeholder="请输入凭证名称（如：发货前打包监控截图）*"
-                      className={`flex-1 min-w-[160px] px-2.5 py-1 text-sm text-slate-900 rounded-md border focus:outline-none focus:ring-2 ${
+                      placeholder="请输入凭证简称（如：仓库打包视频 / 称重底单）*"
+                      className={`flex-1 min-w-[140px] px-2.5 py-1 text-sm text-slate-900 rounded-md border focus:outline-none focus:ring-2 ${
                         !item.title.trim()
                           ? 'border-amber-300 bg-amber-50/30 focus:border-amber-500 focus:ring-amber-500/15'
                           : 'border-slate-300 bg-white focus:border-[#2563EB] focus:ring-blue-500/15'
                       }`}
                     />
-
-                    <select
-                      id={`category-${item.id}`}
-                      aria-label={`第 ${index + 1} 项凭证分类`}
-                      value={item.category}
-                      onChange={(e) =>
-                        onUpdateItem(item.id, {
-                          category: e.target.value as EvidenceCategory,
-                        })
-                      }
-                      className="w-32 shrink-0 px-2.5 py-1 text-xs font-medium text-slate-700 rounded-md border border-slate-300 bg-white focus:outline-none focus:border-[#2563EB]"
-                    >
-                      {EVIDENCE_CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
                   </div>
 
-                  {/* 右侧：简洁状态角标 + 紧凑图标操作按钮 */}
+                  {/* 右侧：媒体类型角标 + 状态角标 + 紧凑图标操作按钮 */}
                   <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded-md border ${
+                        isVideo
+                          ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                          : 'bg-slate-100 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      {isVideo ? (
+                        <Film className="w-3 h-3 text-indigo-600" />
+                      ) : (
+                        <ImageIcon className="w-3 h-3 text-slate-600" />
+                      )}
+                      <span>
+                        {isVideo ? '视频' : '图片'} · {formatBadgeText}
+                      </span>
+                      {durationText && <span>· {durationText}</span>}
+                    </span>
+
                     {hasError ? (
                       <span className="inline-flex items-center px-2 py-0.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                         ⛔ 冲突
@@ -375,7 +474,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                   </div>
                 </div>
 
-                {/* 卡片主体（Card Body）：左 120px × 120px 固定圆角缩略图容器；右 发生时间 + 证据具体说明 */}
+                {/* 卡片主体（Card Body）：左 120px × 120px 固定圆角多媒体缩略图容器；右 发生时间 + 证据具体说明 */}
                 <div className="p-4">
                   {(hasError || hasWarning) && (
                     <div className="mb-3 space-y-1.5">
@@ -411,16 +510,65 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                   )}
 
                   <div className="flex flex-col sm:flex-row gap-4 items-start">
-                    {/* 左侧：固定 120px × 120px 缩略图容器（点击放大预览） */}
+                    {/* 左侧：固定 120px × 120px 多媒体预览容器（支持图片与视频及编码受限优雅降级） */}
                     <div className="w-[120px] h-[120px] shrink-0 relative group border border-slate-200 rounded-lg overflow-hidden flex items-center justify-center bg-slate-100">
-                      {item.previewUrl ? (
-                        <img
-                          src={item.previewUrl}
-                          alt={`凭证 ${item.evidenceCode} 预览：${item.title || item.originalFileName}`}
-                          referrerPolicy="no-referrer"
-                          onClick={() => setPreviewModalItem(item)}
-                          className="w-full h-full object-contain cursor-pointer"
-                        />
+                      {isVideo ? (
+                        item.previewSupported === false || !item.previewUrl ? (
+                          <div
+                            onClick={() => setPreviewModalItem(item)}
+                            className="w-full h-full bg-slate-900 text-slate-100 p-2 flex flex-col items-center justify-center text-center cursor-pointer"
+                            title="视频原件已就绪（当前环境不支持直接播放预览，不影响无损导出）"
+                          >
+                            <Film className="w-5 h-5 text-blue-300 mb-1 shrink-0" />
+                            <span className="text-[10px] leading-tight text-slate-200">
+                              视频原件已就绪（不支持直接预览，不影响无损导出）
+                            </span>
+                          </div>
+                        ) : (
+                          <>
+                            <video
+                              src={item.previewUrl}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              onClick={() => setPreviewModalItem(item)}
+                              onError={() =>
+                                onUpdateItem(item.id, {
+                                  previewSupported: false,
+                                })
+                              }
+                              className="w-full h-full object-cover cursor-pointer bg-slate-950"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPreviewModalItem(item)}
+                              aria-label={`播放预览视频凭证 ${item.evidenceCode}`}
+                              className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-white bg-slate-900/85 hover:bg-slate-900 rounded transition-opacity cursor-pointer"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                              <span>播放</span>
+                            </button>
+                          </>
+                        )
+                      ) : item.previewUrl ? (
+                        <>
+                          <img
+                            src={item.previewUrl}
+                            alt={`凭证 ${item.evidenceCode} 预览：${item.title || item.originalFileName}`}
+                            referrerPolicy="no-referrer"
+                            onClick={() => setPreviewModalItem(item)}
+                            className="w-full h-full object-contain cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setPreviewModalItem(item)}
+                            aria-label={`放大查看凭证 ${item.evidenceCode} 原图与哈希详情`}
+                            className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-white bg-slate-900/80 hover:bg-slate-900 rounded transition-opacity cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>放大</span>
+                          </button>
+                        </>
                       ) : (
                         <div className="text-[11px] text-slate-500 p-2 text-center leading-tight">
                           无损原件
@@ -428,18 +576,6 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                             {item.originalFileName}
                           </div>
                         </div>
-                      )}
-
-                      {item.previewUrl && (
-                        <button
-                          type="button"
-                          onClick={() => setPreviewModalItem(item)}
-                          aria-label={`放大查看凭证 ${item.evidenceCode} 原图与哈希详情`}
-                          className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-white bg-slate-900/80 hover:bg-slate-900 rounded transition-opacity cursor-pointer"
-                        >
-                          <Eye className="w-3 h-3" />
-                          <span>放大</span>
-                        </button>
                       )}
                     </div>
 
@@ -472,8 +608,10 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                           htmlFor={`desc-${item.id}`}
                           className="block text-xs font-medium text-slate-700 mb-1"
                         >
-                          证据具体说明（证明目的）{' '}
-                          <span className="text-amber-600">*</span>
+                          证据文字说明（证明目的）{' '}
+                          <span className="text-xs font-normal text-slate-400">
+                            （选填，将写入 02_证据目录.txt）
+                          </span>
                         </label>
                         <textarea
                           id={`desc-${item.id}`}
@@ -484,7 +622,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                               description: e.target.value,
                             })
                           }
-                          placeholder="说明该凭证证明的具体客观事实（未填写将如实标注为【未填写】）"
+                          placeholder="例如：2026-05-01 14:15 仓库监控记录打包过程，画面清晰显示装入3件完好商品并封箱..."
                           className={`w-full px-3 py-1.5 text-sm text-slate-900 rounded-lg border focus:outline-none focus:ring-2 ${
                             !item.description.trim()
                               ? 'border-amber-300 bg-amber-50/30 focus:border-amber-500 focus:ring-amber-500/15'
@@ -499,13 +637,14 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                 {/* 卡片底部（可折叠技术元数据栏——渐进式披露） */}
                 <div className="px-4 py-2 bg-slate-50/80 border-t border-slate-100 text-xs text-slate-500">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-slate-600">
-                      原始文件: {item.originalFileName} ({kbSize} KB)
+                    <span className="font-mono text-slate-600 truncate max-w-full sm:max-w-[65%]">
+                      原始文件: {item.originalFileName} ({readableSize}
+                      {durationText ? ` · 时长 ${durationText}` : ''}) → 03_证据材料/{archiveFileName}
                     </span>
                     <button
                       type="button"
                       onClick={() => toggleMetaExpand(item.id)}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] hover:text-[#1D4ED8] cursor-pointer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] hover:text-[#1D4ED8] cursor-pointer shrink-0"
                     >
                       <span>
                         {isMetaExpanded
@@ -530,13 +669,13 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                       </div>
                       <div>
                         <strong className="text-slate-700">精确字节数：</strong>
-                        {formatExactBytes(item.byteSize)}
+                        {formatReadableBytesWithExact(item.byteSize)}
                       </div>
                       <div>
                         <strong className="text-slate-700">
-                          包内归档路径：
+                          包内相对归档路径：
                         </strong>
-                        证据原件/{archiveFileName}
+                        03_证据材料/{archiveFileName}
                       </div>
                     </div>
                   )}
@@ -547,7 +686,7 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
         </div>
       )}
 
-      {/* Modal for Full Original Image Inspection */}
+      {/* Modal for Full Original Image or Video Inspection */}
       {previewModalItem && (
         <div
           role="dialog"
@@ -568,13 +707,16 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
                   className="text-base font-semibold text-slate-900"
                 >
                   原始无损凭证预览：[{previewModalItem.evidenceCode}]{' '}
+                  {previewModalItem.evidenceTag
+                    ? `（${previewModalItem.evidenceTag}）`
+                    : ''}{' '}
                   {previewModalItem.title || previewModalItem.originalFileName}
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setPreviewModalItem(null)}
-                aria-label="关闭原图预览弹窗"
+                aria-label="关闭原件预览弹窗"
                 className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -582,21 +724,52 @@ export const EvidenceManagerPanel: React.FC<EvidenceManagerPanelProps> = ({
             </div>
 
             <div className="bg-slate-100 border border-slate-200 rounded-lg p-3 flex items-center justify-center max-h-[60vh] overflow-auto">
-              <img
-                src={previewModalItem.previewUrl}
-                alt={
-                  previewModalItem.title || previewModalItem.originalFileName
-                }
-                referrerPolicy="no-referrer"
-                className="max-w-full max-h-[55vh] object-contain"
-              />
+              {previewModalItem.mediaType === 'video' ? (
+                previewModalItem.previewSupported === false ||
+                !previewModalItem.previewUrl ? (
+                  <div className="p-8 text-center text-slate-700 space-y-2">
+                    <Film className="w-8 h-8 text-[#2563EB] mx-auto" />
+                    <p className="text-sm font-semibold">
+                      视频原件已就绪（当前环境不支持直接播放预览，不影响无损导出）
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      部分 H.265 / HEVC 编码视频受限于当前系统解码器无法直接播放，但原始文件字节与 SHA-256 已完整保留，将 100% 无损写入 ZIP 包的 03_证据材料/ 目录。
+                    </p>
+                  </div>
+                ) : (
+                  <video
+                    src={previewModalItem.previewUrl}
+                    controls
+                    autoPlay
+                    preload="metadata"
+                    onError={() => {
+                      onUpdateItem(previewModalItem.id, {
+                        previewSupported: false,
+                      });
+                      setPreviewModalItem((prev) =>
+                        prev ? { ...prev, previewSupported: false } : null
+                      );
+                    }}
+                    className="max-w-full max-h-[55vh] rounded bg-black"
+                  />
+                )
+              ) : (
+                <img
+                  src={previewModalItem.previewUrl}
+                  alt={
+                    previewModalItem.title || previewModalItem.originalFileName
+                  }
+                  referrerPolicy="no-referrer"
+                  className="max-w-full max-h-[55vh] object-contain"
+                />
+              )}
             </div>
 
             <div className="mt-4 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs font-mono text-slate-700 space-y-1">
               <div>原始文件名：{previewModalItem.originalFileName}</div>
               <div>
                 精确字节数：{formatExactBytes(previewModalItem.byteSize)}
-                （直接引用原始 File 对象，零二次编码）
+                （直接引用原始 File 对象，零重编码）
               </div>
               <div className="break-all">
                 完整 SHA-256：

@@ -6,17 +6,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CaseBasicFacts, EvidenceItem } from './types/evidence';
 import {
+  ConcurrentUploadCoordinator,
+  evaluateExportGate,
   renumberEvidenceItems,
   sortEvidenceByTimestampAsc,
-  validateUploadedFile,
   validateWorkspace,
-  verifyImageMagicBytes,
+  verifyMediaMagicBytes,
 } from './utils/validator';
 import {
   buildArchiveFilenameMap,
-  buildEvidenceZipPackage,
   computeFileSha256,
-  saveZipBlobToUserDisk,
+  exportEvidenceZipToDisk,
 } from './utils/cryptoAndZip';
 import {
   createEmptyCaseFacts,
@@ -60,6 +60,65 @@ function formatTimeHms(isoOrDate: string | Date): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+/**
+ * 异步提取本地视频文件的元数据（时长与解码器可播放性），带 2.5s 超时保护
+ * 若编码不受当前 WebView 支持（如部分 HEVC .mov），安全返回 previewSupported: false，绝不阻塞原件保留与无损导出
+ */
+function probeVideoMetadata(previewUrl: string): Promise<{
+  durationSeconds: number | null;
+  previewSupported: boolean;
+}> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined' || !previewUrl) {
+      resolve({ durationSeconds: null, previewSupported: false });
+      return;
+    }
+
+    let settled = false;
+    const videoEl = document.createElement('video');
+    videoEl.preload = 'metadata';
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+
+    const finish = (result: {
+      durationSeconds: number | null;
+      previewSupported: boolean;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      videoEl.onloadedmetadata = null;
+      videoEl.onerror = null;
+      try {
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      } catch {
+        // ignore
+      }
+      resolve(result);
+    };
+
+    const timeoutId = setTimeout(() => {
+      finish({ durationSeconds: null, previewSupported: false });
+    }, 2500);
+
+    videoEl.onloadedmetadata = () => {
+      const dur = videoEl.duration;
+      finish({
+        durationSeconds:
+          Number.isFinite(dur) && dur >= 0 ? Math.round(dur) : null,
+        previewSupported: true,
+      });
+    };
+
+    videoEl.onerror = () => {
+      finish({ durationSeconds: null, previewSupported: false });
+    };
+
+    videoEl.src = previewUrl;
+  });
+}
+
 export default function App() {
   // 默认启动为纯净空白工作区（createEmptyCaseFacts 所有字段为 ""，items 为 []）
   const [facts, setFacts] = useState<CaseBasicFacts>(() =>
@@ -77,7 +136,14 @@ export default function App() {
   );
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
 
-  // V0.2.2 IndexedDB 自动暂存、0ms/16ms 即刻事务入队、写入中途关闭保护与启动恢复锁（Hydration Lock）
+  // V0.3.2 多批次并发上传防竞态协调器（同步扣减在途容量 + 同步单调递增分配唯一 3 位编号 + Promise 队列锁 + uploadGeneration 代次取消）
+  const uploadCoordinatorRef = useRef<ConcurrentUploadCoordinator | null>(null);
+  if (!uploadCoordinatorRef.current) {
+    uploadCoordinatorRef.current = new ConcurrentUploadCoordinator();
+  }
+  const workspaceGenerationRef = useRef<number>(1);
+
+  // V0.3.2 IndexedDB 自动暂存（元数据与二进制分离存储）、16ms 即刻事务入队、写入中途关闭保护与启动恢复锁（Hydration Lock）
   const persistenceManagerRef = useRef<WorkspacePersistenceManager | null>(
     null
   );
@@ -115,6 +181,14 @@ export default function App() {
     null
   );
 
+  /**
+   * V0.3.3 / V0.3.2（P1-03 & B-02）：同步推进工作区代次（workspaceGenerationRef）并立即作废所有在途上传批次、同步最新账本与编号池
+   */
+  const invalidateUploadsAndSync = useCallback((nextItems: EvidenceItem[]) => {
+    workspaceGenerationRef.current += 1;
+    uploadCoordinatorRef.current?.invalidatePendingUploads(nextItems);
+  }, []);
+
   // 释放旧的 ObjectURL 避免内存泄漏
   const revokePreviewUrls = useCallback((list: EvidenceItem[]) => {
     list.forEach((item) => {
@@ -128,7 +202,7 @@ export default function App() {
     });
   }, []);
 
-  // 启动时从 IndexedDB 恢复未导出的草稿（带 Hydration Lock 与用户抢先编辑保护）
+  // 启动时从 IndexedDB 恢复未导出的草稿（带 Hydration Lock、V0.2.x 旧草稿无损迁移与用户抢先编辑保护）
   useEffect(() => {
     let cancelled = false;
     const manager = persistenceManagerRef.current!;
@@ -168,13 +242,22 @@ export default function App() {
         !isWorkspaceCompletelyEmpty(res.draft.facts, res.draft.items)
       ) {
         skipNextAutoSaveRef.current = true;
+        latestFactsRef.current = res.draft.facts;
+        latestItemsRef.current = res.draft.items;
+        invalidateUploadsAndSync(res.draft.items);
         setFacts(res.draft.facts);
         setItems(res.draft.items);
         const timeStr = formatTimeHms(res.draft.savedAt);
         setLastSavedTimeText(timeStr);
         setPersistenceState('saved');
+        const migratedCount = res.draft.items.filter(
+          (i) =>
+            i.migratedFromLegacy && (!i.evidenceTag || !i.evidenceTag.trim())
+        ).length;
         setRestoredDraftNotice(
-          `已从浏览器本地存储恢复上次未导出的草稿（保存于 ${timeStr}，含 ${res.draft.items.length} 份凭证）`
+          migratedCount > 0
+            ? `已从本地存储无损恢复上次未导出的草稿（保存于 ${timeStr}，含 ${res.draft.items.length} 份凭证；其中 ${migratedCount} 份旧版凭证请补选“证据类型标签”）`
+            : `已从浏览器本地存储恢复上次未导出的草稿（保存于 ${timeStr}，含 ${res.draft.items.length} 份凭证）`
         );
         if (res.hasIntegrityWarning) {
           setIntegrityWarningNotice(
@@ -191,12 +274,9 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [invalidateUploadsAndSync]);
 
-  // 修复 A：当检测到用户修改了案件事实或增删改了凭证列表时：
-  // 立即同步将状态设为 persistenceState = 'saving'，并以 16ms 极简微任务触发 persistenceManager.saveDraft，
-  // 依靠 WorkspacePersistenceManager 内置的 revision 单调递增锁自动合并高频并发写入，
-  // 只有当最新的 revision 完成 transaction.oncomplete (!res.superseded) 后才切换为 persistenceState = 'saved'
+  // 当检测到用户修改了案件事实或增删改了凭证列表时，立即同步设为 'saving' 并以 16ms 微任务触发 saveDraft
   useEffect(() => {
     if (isHydratingRef.current) return;
     if (skipNextAutoSaveRef.current) {
@@ -224,7 +304,6 @@ export default function App() {
           setPersistenceErrorText(res.userMessage);
           return;
         }
-        // 仅当最新 revision 完成 transaction.oncomplete 且未被更新的 revision 取代时，才切换为 saved
         if (!res.superseded) {
           isSavingInFlightRef.current = false;
           setPersistenceState('saved');
@@ -239,8 +318,7 @@ export default function App() {
     };
   }, [facts, items]);
 
-  // 修复 A：在 beforeunload 监听器中，若当前处于 persistenceState === 'saving'（即底层 IndexedDB 事务尚未 oncomplete 完成），
-  // 调用 event.preventDefault(); event.returnValue = ''; 触发浏览器/WebView2 原生关闭确认提示，防止在大图写入中途强行杀死进程
+  // 在 beforeunload 监听器中保护正在写入的 IndexedDB 事务
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (isHydratingRef.current) return;
@@ -270,7 +348,7 @@ export default function App() {
     [facts, items]
   );
 
-  // 实时计算 ZIP 包内唯一归档文件名映射（含大小写不敏感重复编号 _dup2 防覆盖）
+  // 实时计算 ZIP 包内唯一归档文件名映射（[3位序号]_[证据标签]_[原始文件名]）
   const archiveNameMap = useMemo(() => buildArchiveFilenameMap(items), [items]);
 
   // 当前工作区凭证累计字节数
@@ -304,11 +382,36 @@ export default function App() {
 
   // 加载案例一：完整正常纠纷（虚构测试）
   const handleLoadCaseOne = async () => {
+    // 铁律：函数入口同步释放旧预览 URL 并立即清空 latestItemsRef、作废在途上传批次
+    const prevItemsToRevoke = latestItemsRef.current;
+    latestItemsRef.current = [];
+    invalidateUploadsAndSync([]);
+    revokePreviewUrls(prevItemsToRevoke);
+    const loadGen = workspaceGenerationRef.current;
     userEditedBeforeHydrationRef.current = true;
     isHydratingRef.current = false;
-    revokePreviewUrls(items);
+
     await persistenceManagerRef.current?.clearDraft();
     const { facts: c1Facts, items: c1Items } = await generateMockCaseOne();
+    if (workspaceGenerationRef.current !== loadGen) {
+      revokePreviewUrls(c1Items);
+      return;
+    }
+
+    // 异步等待结束后、准备最终替换工作区之前，若 latestItemsRef.current 中仍有不属于 c1Items 的旧条目，将其彻底释放且不释放 c1Items 自身的 previewUrl
+    if (latestItemsRef.current.length > 0) {
+      const c1UrlSet = new Set(c1Items.map((item) => item.previewUrl));
+      const lingeringOldItems = latestItemsRef.current.filter(
+        (item) => !c1UrlSet.has(item.previewUrl)
+      );
+      if (lingeringOldItems.length > 0) {
+        revokePreviewUrls(lingeringOldItems);
+      }
+    }
+
+    latestFactsRef.current = c1Facts;
+    latestItemsRef.current = c1Items;
+    invalidateUploadsAndSync(c1Items);
     setFacts(c1Facts);
     setItems(c1Items);
     setValidationTriggered(false);
@@ -322,11 +425,36 @@ export default function App() {
 
   // 加载案例二：含重复凭证与缺失项（虚构测试）
   const handleLoadCaseTwo = async () => {
+    // 铁律：函数入口同步释放旧预览 URL 并立即清空 latestItemsRef、作废在途上传批次
+    const prevItemsToRevoke = latestItemsRef.current;
+    latestItemsRef.current = [];
+    invalidateUploadsAndSync([]);
+    revokePreviewUrls(prevItemsToRevoke);
+    const loadGen = workspaceGenerationRef.current;
     userEditedBeforeHydrationRef.current = true;
     isHydratingRef.current = false;
-    revokePreviewUrls(items);
+
     await persistenceManagerRef.current?.clearDraft();
     const { facts: c2Facts, items: c2Items } = await generateMockCaseTwo();
+    if (workspaceGenerationRef.current !== loadGen) {
+      revokePreviewUrls(c2Items);
+      return;
+    }
+
+    // 异步等待结束后、准备最终替换工作区之前，若 latestItemsRef.current 中仍有不属于 c2Items 的旧条目，将其彻底释放且不释放 c2Items 自身的 previewUrl
+    if (latestItemsRef.current.length > 0) {
+      const c2UrlSet = new Set(c2Items.map((item) => item.previewUrl));
+      const lingeringOldItems = latestItemsRef.current.filter(
+        (item) => !c2UrlSet.has(item.previewUrl)
+      );
+      if (lingeringOldItems.length > 0) {
+        revokePreviewUrls(lingeringOldItems);
+      }
+    }
+
+    latestFactsRef.current = c2Facts;
+    latestItemsRef.current = c2Items;
+    invalidateUploadsAndSync(c2Items);
     setFacts(c2Facts);
     setItems(c2Items);
     setValidationTriggered(false);
@@ -338,14 +466,19 @@ export default function App() {
     setConfirmModalOpen(false);
   };
 
-  // 清空当前工作区（同步擦除 IndexedDB 并推进 revision 防止在途保存回写）
+  // 清空当前工作区（在任何 await 之前同步作废在途上传、重置编号游标与容量账本，并推进 revision 防止在途保存回写）
   const handleClearWorkspace = async () => {
+    const prevItemsToRevoke = latestItemsRef.current;
+    latestItemsRef.current = [];
+    invalidateUploadsAndSync([]);
     userEditedBeforeHydrationRef.current = true;
     isHydratingRef.current = false;
     isSavingInFlightRef.current = false;
-    revokePreviewUrls(items);
+    revokePreviewUrls(prevItemsToRevoke);
     skipNextAutoSaveRef.current = true;
-    setFacts(createEmptyCaseFacts());
+    const emptyFacts = createEmptyCaseFacts();
+    latestFactsRef.current = emptyFacts;
+    setFacts(emptyFacts);
     setItems([]);
     setValidationTriggered(false);
     setUploadErrors([]);
@@ -363,7 +496,7 @@ export default function App() {
     }
   };
 
-  // 修复 C：本地凭证上传（先执行 validateUploadedFile，通过后读取 arrayBuffer 执行 verifyImageMagicBytes 真实文件头校验）
+  // V0.3.2 多媒体凭证上传（通过 ConcurrentUploadCoordinator + uploadGeneration + AbortSignal 消除上传与清空/切换工作区竞态）
   const handleUploadFiles = useCallback(
     async (
       fileList: FileList | File[],
@@ -373,92 +506,159 @@ export default function App() {
       if (filesArray.length === 0) return;
 
       userEditedBeforeHydrationRef.current = true;
+      const coordinator = uploadCoordinatorRef.current!;
+      const startGeneration = workspaceGenerationRef.current;
 
-      let runningTotalBytes = items.reduce(
-        (sum, item) => sum + item.byteSize,
-        0
-      );
-      const startIndex = items.length;
-      const newItems: EvidenceItem[] = [];
-      const rejectedMessages: string[] = [];
+      const localBatchErrors: string[] = [];
 
-      for (let i = 0; i < filesArray.length; i++) {
-        const rawFile = filesArray[i];
-        const check = validateUploadedFile(rawFile, runningTotalBytes);
-        if (!check.valid) {
-          if (check.reason) {
-            rejectedMessages.push(check.reason);
-          }
-          continue;
-        }
+      const batchResult = await coordinator.processUploadBatch<EvidenceItem>(
+        filesArray,
+        async (rawFile, assignedCode, batchIndex, signal) => {
+          const isStale = () =>
+            signal.aborted ||
+            workspaceGenerationRef.current !== startGeneration;
 
-        try {
-          // 修复 C：读取原始二进制头部并执行真实图片 Magic Bytes 签名核验
-          const buf = await rawFile.arrayBuffer();
-          const magicCheck = verifyImageMagicBytes(buf, rawFile.name);
-          if (!magicCheck.valid) {
-            rejectedMessages.push(
-              magicCheck.reason ||
-                `文件“${rawFile.name}”内容不是有效的图片二进制格式，已拒绝上传。`
-            );
-            continue;
-          }
-
-          const seqNum = String(startIndex + newItems.length + 1).padStart(
-            2,
-            '0'
-          );
-          const { sha256Full, sha256Short, isHashFallback } =
-            await computeFileSha256(rawFile);
-
-          let previewUrl = '';
+          let createdPreviewUrl = '';
           try {
-            previewUrl = URL.createObjectURL(rawFile);
-          } catch {
-            previewUrl = '';
+            if (isStale()) return null;
+
+            // 铁律：仅读取前 64 字节切片校验 Magic Bytes，绝不将整个大视频读入内存！
+            const headerSliceBuffer = await rawFile.slice(0, 64).arrayBuffer();
+            if (isStale()) return null;
+
+            const magicCheck = verifyMediaMagicBytes(
+              headerSliceBuffer,
+              rawFile.name
+            );
+            if (!magicCheck.valid || !magicCheck.mediaType) {
+              localBatchErrors.push(
+                magicCheck.reason ||
+                  `文件“${rawFile.name}”内容不是有效的图片或视频二进制格式，已拒绝上传。`
+              );
+              return null;
+            }
+
+            const { sha256Full, sha256Short, isHashFallback } =
+              await computeFileSha256(rawFile, { signal });
+            if (isStale()) return null;
+
+            try {
+              createdPreviewUrl = URL.createObjectURL(rawFile);
+            } catch {
+              createdPreviewUrl = '';
+            }
+
+            let durationSeconds: number | null = null;
+            let previewSupported = true;
+            if (magicCheck.mediaType === 'video') {
+              const videoMeta = await probeVideoMetadata(createdPreviewUrl);
+              if (isStale()) {
+                if (createdPreviewUrl) {
+                  try {
+                    URL.revokeObjectURL(createdPreviewUrl);
+                  } catch {
+                    // ignore
+                  }
+                }
+                return null;
+              }
+              durationSeconds = videoMeta.durationSeconds;
+              previewSupported = videoMeta.previewSupported;
+            }
+
+            if (isStale()) {
+              if (createdPreviewUrl) {
+                try {
+                  URL.revokeObjectURL(createdPreviewUrl);
+                } catch {
+                  // ignore
+                }
+              }
+              return null;
+            }
+
+            const baseTitle = rawFile.name.replace(/\.[^/.]+$/, '');
+
+            return {
+              id: `local-${Date.now()}-${batchIndex}-${Math.random().toString(36).slice(2, 7)}`,
+              evidenceCode: assignedCode,
+              title: baseTitle,
+              evidenceTag: '',
+              category: '其他凭证',
+              mediaType: magicCheck.mediaType,
+              fileFormat: magicCheck.fileFormat || 'PNG',
+              durationSeconds,
+              previewSupported,
+              migratedFromLegacy: false,
+              timestamp: '',
+              description: '',
+              rawFile,
+              previewUrl: createdPreviewUrl,
+              originalFileName: rawFile.name,
+              byteSize: rawFile.size,
+              sha256Full,
+              sha256Short,
+              isHashFallback,
+            };
+          } catch (err) {
+            if (createdPreviewUrl) {
+              try {
+                URL.revokeObjectURL(createdPreviewUrl);
+              } catch {
+                // ignore
+              }
+            }
+            const errName =
+              err && typeof err === 'object' && 'name' in err
+                ? String((err as { name?: unknown }).name)
+                : '';
+            if (isStale() || errName === 'AbortError') {
+              return null;
+            }
+            const errMsg =
+              err instanceof Error
+                ? err.message
+                : '读取本地文件二进制数据失败';
+            localBatchErrors.push(`文件“${rawFile.name}”读取失败：${errMsg}`);
+            return null;
           }
-
-          const baseTitle = rawFile.name.replace(/\.[^/.]+$/, '');
-
-          newItems.push({
-            id: `local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
-            evidenceCode: `E${seqNum}`,
-            title: baseTitle,
-            category: '其他凭证',
-            timestamp: '',
-            description: '',
-            rawFile,
-            previewUrl,
-            originalFileName: rawFile.name,
-            byteSize: rawFile.size,
-            sha256Full,
-            sha256Short,
-            isHashFallback,
-          });
-
-          runningTotalBytes += rawFile.size;
-        } catch (err) {
-          const errMsg =
-            err instanceof Error ? err.message : '读取本地文件二进制数据失败';
-          rejectedMessages.push(`文件“${rawFile.name}”读取失败：${errMsg}`);
         }
+      );
+
+      // 若该上传批次在异步执行期间已被清空/切换工作区作废，严禁回写 items 或错误提示，并确保释放任何残留 ObjectURL
+      if (
+        batchResult.invalidated ||
+        workspaceGenerationRef.current !== startGeneration
+      ) {
+        revokePreviewUrls(batchResult.acceptedItems);
+        return;
       }
 
-      if (rejectedMessages.length > 0) {
-        setUploadErrors(rejectedMessages);
+      const { acceptedItems, rejectedMessages } = batchResult;
+      const combinedErrors = [...rejectedMessages, ...localBatchErrors];
+      if (combinedErrors.length > 0) {
+        setUploadErrors(combinedErrors);
       } else {
         setUploadErrors([]);
       }
 
-      if (newItems.length > 0) {
-        setItems((prev) => [...prev, ...newItems]);
+      if (acceptedItems.length > 0) {
+        if (workspaceGenerationRef.current !== startGeneration) {
+          revokePreviewUrls(acceptedItems);
+          return;
+        }
+        const nextSnapshot = [...latestItemsRef.current, ...acceptedItems];
+        latestItemsRef.current = nextSnapshot;
+        setItems(nextSnapshot);
         setLastExportMessage(null);
         setExportErrorMessage(null);
 
         if (options?.fromClipboard) {
-          const names = newItems.map((n) => n.originalFileName).join('、');
+          const names = acceptedItems
+            .map((n) => n.originalFileName)
+            .join('、');
           setClipboardToastText(
-            `已通过剪贴板粘贴添加 ${newItems.length} 张截图（${names}），并完成真实文件头 Magic Bytes 与 SHA-256 校验。`
+            `已通过剪贴板粘贴添加 ${acceptedItems.length} 张截图（${names}），并完成真实文件头 Magic Bytes 与 SHA-256 校验。`
           );
           setTimeout(() => {
             setClipboardToastText(null);
@@ -466,7 +666,7 @@ export default function App() {
         }
       }
     },
-    [items]
+    [revokePreviewUrls]
   );
 
   // 全局 Ctrl+V / Cmd+V 剪贴板截图粘贴监听（严格保障 <input>/<textarea> 普通文字粘贴不受影响）
@@ -495,12 +695,27 @@ export default function App() {
     };
   }, [handleUploadFiles]);
 
-  // 更新单条凭证属性
+  // 更新单条凭证属性（修复二 B-02：基于 latestItemsRef.current 同步计算 nextSnapshot，当手动修改 evidenceCode 时同步调用 invalidateUploadsAndSync 作废旧在途上传并重建编号池）
   const handleUpdateItem = (id: string, patch: Partial<EvidenceItem>) => {
     userEditedBeforeHydrationRef.current = true;
-    setItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    const currentList = latestItemsRef.current;
+    const targetItem = currentList.find((item) => item.id === id);
+    const isCodeChanged =
+      patch.evidenceCode !== undefined &&
+      targetItem !== undefined &&
+      patch.evidenceCode !== targetItem.evidenceCode;
+
+    const nextSnapshot = currentList.map((item) =>
+      item.id === id ? { ...item, ...patch } : item
     );
+    latestItemsRef.current = nextSnapshot;
+
+    if (isCodeChanged) {
+      // 当用户手动修改了证据编号时，同步递增工作区代次并使旧上传代次失效、中止旧 AbortController、以最新列表重建已提交容量与编号池！
+      invalidateUploadsAndSync(nextSnapshot);
+    }
+
+    setItems(nextSnapshot);
     setLastExportMessage(null);
     setExportErrorMessage(null);
   };
@@ -508,59 +723,80 @@ export default function App() {
   // 上移 / 下移凭证顺序
   const handleMoveItem = (index: number, direction: 'up' | 'down') => {
     userEditedBeforeHydrationRef.current = true;
+    const currentList = latestItemsRef.current;
     const targetIndex = direction === 'up' ? index - 1 : index + 1;
-    if (targetIndex < 0 || targetIndex >= items.length) return;
-    setItems((prev) => {
-      const copy = [...prev];
-      const temp = copy[index];
-      copy[index] = copy[targetIndex];
-      copy[targetIndex] = temp;
-      return copy;
-    });
+    if (targetIndex < 0 || targetIndex >= currentList.length) return;
+    const nextSnapshot = [...currentList];
+    const temp = nextSnapshot[index];
+    nextSnapshot[index] = nextSnapshot[targetIndex];
+    nextSnapshot[targetIndex] = temp;
+    latestItemsRef.current = nextSnapshot;
+    setItems(nextSnapshot);
     setLastExportMessage(null);
     setExportErrorMessage(null);
   };
 
-  // 删除单条凭证
+  // 删除单条凭证（统一基于 latestItemsRef.current 计算 nextSnapshot、同步更新 latestItemsRef、同步调用 invalidateUploadsAndSync）
   const handleDeleteItem = (id: string) => {
     userEditedBeforeHydrationRef.current = true;
-    setItems((prev) => {
-      const target = prev.find((i) => i.id === id);
-      if (target && target.previewUrl?.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(target.previewUrl);
-        } catch {
-          // ignore
-        }
+    const currentList = latestItemsRef.current;
+    const target = currentList.find((i) => i.id === id);
+    if (target && target.previewUrl?.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(target.previewUrl);
+      } catch {
+        // ignore
       }
-      return prev.filter((i) => i.id !== id);
-    });
+    }
+    const nextSnapshot = currentList.filter((i) => i.id !== id);
+    latestItemsRef.current = nextSnapshot;
+    invalidateUploadsAndSync(nextSnapshot);
+    setItems(nextSnapshot);
     setLastExportMessage(null);
     setExportErrorMessage(null);
   };
 
-  // 一键按当前顺序重新编号（E01..En）
+  // 一键按当前顺序重新编号（001..N，统一基于 latestItemsRef.current 计算 nextSnapshot、同步更新 latestItemsRef、同步调用 invalidateUploadsAndSync）
   const handleRenumberAll = () => {
     userEditedBeforeHydrationRef.current = true;
-    setItems((prev) => renumberEvidenceItems(prev));
+    const nextSnapshot = renumberEvidenceItems(latestItemsRef.current);
+    latestItemsRef.current = nextSnapshot;
+    invalidateUploadsAndSync(nextSnapshot);
+    setItems(nextSnapshot);
     setLastExportMessage(null);
     setExportErrorMessage(null);
   };
 
-  // 按发生时间自动升序排列
+  // 按发生时间自动升序排列（统一基于 latestItemsRef.current 计算 nextSnapshot、同步更新 latestItemsRef、同步调用 invalidateUploadsAndSync）
   const handleSortByTimestamp = () => {
     userEditedBeforeHydrationRef.current = true;
-    setItems((prev) => sortEvidenceByTimestampAsc(prev));
+    const nextSnapshot = sortEvidenceByTimestampAsc(latestItemsRef.current);
+    latestItemsRef.current = nextSnapshot;
+    invalidateUploadsAndSync(nextSnapshot);
+    setItems(nextSnapshot);
     setLastExportMessage(null);
     setExportErrorMessage(null);
   };
 
-  // 执行无损 ZIP 打包与 Windows 原生“另存为”对话框 / 浏览器下载
+  // 执行无损流式 ZIP 打包与 Windows 原生“另存为”对话框 / 浏览器下载（阻断性错误硬拦截，失败时保留工作区全部状态不丢失）
   const handleExecuteZipExport = async () => {
+    const exportGate = evaluateExportGate(validation, items.length);
+
     if (items.length === 0) {
       setValidationTriggered(true);
       setExportErrorMessage(
-        '当前凭证列表为空，无法导出 ZIP 资料包。请先上传至少 1 张本地凭证图片或加载测试样本。'
+        '当前凭证列表为空，无法导出 ZIP 资料包。请先上传至少 1 份本地图片或视频凭证，或加载测试样本。'
+      );
+      return;
+    }
+
+    // 铁律：存在任何阻断性错误（hasBlockingErrors === true）时严禁绕过导出！
+    if (exportGate.isStrictlyBlocked) {
+      setValidationTriggered(true);
+      setConfirmModalOpen(true);
+      setExportErrorMessage(
+        exportGate.blockReason ||
+          `当前工作区存在 ${validation.errors.length} 项阻断性错误，已严格拦截导出。请先修正全部阻断项后再执行导出。`
       );
       return;
     }
@@ -570,19 +806,22 @@ export default function App() {
     setLastExportMessage(null);
 
     try {
-      const { zipBlob, zipFilename } = await buildEvidenceZipPackage(
+      const exportResult = await exportEvidenceZipToDisk(
         facts,
         items,
         validation,
         new Date()
       );
-      const saveResult = await saveZipBlobToUserDisk(zipBlob, zipFilename);
-      if (saveResult.cancelled) {
+      if (exportResult.cancelled) {
         return;
       }
+      const modeLabel =
+        exportResult.mode === 'stream-file-picker'
+          ? '流式直写磁盘'
+          : '内存无损打包';
       setLastExportMessage(
-        `已成功在本地生成并导出：${zipFilename}（共打包 ${items.length} 份原始无损凭证文件，ZIP 大小 ${(
-          zipBlob.size / 1024
+        `已成功在本地生成并导出（${modeLabel}）：${exportResult.zipFilename}（含 00_阅读说明、01_案件基本事实说明、02_证据目录及 03_证据材料/ 下 ${items.length} 份原始无损凭证，ZIP 大小 ${(
+          exportResult.totalBytesWritten / 1024
         ).toFixed(1)} KB）`
       );
     } catch (err) {
@@ -591,7 +830,7 @@ export default function App() {
           ? err.message
           : '未知打包异常，请检查本地文件是否被移动或删除';
       setExportErrorMessage(
-        `生成或下载 ZIP 资料包时发生异常：${reason}。请核对凭证原件后重试。`
+        `生成或下载 ZIP 资料包时发生异常：${reason}。当前工作区已录入的事实与证据均安全保留，请核对后重试。`
       );
     } finally {
       setIsExporting(false);
@@ -689,10 +928,10 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white py-4 px-6 mt-8">
         <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>
-            电商售后举证资料整理器 V0.2.2（纯本地离线版） · 一个简单、可靠、可离线使用的本地电商售后举证资料整理工具
+            电商售后举证资料整理器 V0.3.3（纯本地离线版） · 一个简单、可靠、可离线使用的本地电商售后举证资料整理工具
           </span>
           <span>
-            零外部上传 · 原始凭证 Byte-for-Byte 无损保护 · 仅供本地归档与人工核对，不对申诉结果作任何承诺
+            零外部上传 · 原始图片与视频 Byte-for-Byte 无损保护 · 仅供本地归档与人工核对，不对申诉结果作任何承诺
           </span>
         </div>
       </footer>

@@ -1,21 +1,36 @@
-import { CaseBasicFacts, EvidenceItem } from '../types/evidence';
+import { CaseBasicFacts, EvidenceItem, MediaType } from '../types/evidence';
 import { computeFileSha256 } from './cryptoAndZip';
 
 export const DB_NAME = 'EcommerceEvidenceOrganizerDB';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const STORE_NAME = 'workspace_drafts';
+export const BLOB_STORE_NAME = 'evidence_blobs';
 export const ACTIVE_WORKSPACE_KEY = 'ACTIVE_WORKSPACE_V0_2';
-export const WORKSPACE_SCHEMA_VERSION = '0.2.2';
+export const WORKSPACE_SCHEMA_VERSION = '0.3.3';
 
 /**
- * 写入 IndexedDB 的单条凭证结构（严格剔除临时 blob: previewUrl，保留原始 File | Blob 二进制对象）
+ * 写入 IndexedDB workspace_drafts 的单条凭证元数据结构：
+ * V0.3.1 实现元数据与大体积二进制（File / Blob）分离存储：
+ * - workspace_drafts 仅保存轻量元数据（严格剔除临时 blob: previewUrl 与大体积 rawFile）
+ * - evidence_blobs 独立存储 { id, byteSize, sha256Full, rawFile }，仅在凭证新增或底层文件指纹变化时写入
+ * - 保留可选 rawFile?: File | Blob 以向下兼容 V0.2.x / V0.3.0 旧版内嵌结构迁移与单元测试注入
  */
 export type PersistedEvidenceItem = Omit<
   EvidenceItem,
   'previewUrl' | 'rawFile' | 'integrityError'
 > & {
-  rawFile: File | Blob;
+  rawFile?: File | Blob;
 };
+
+/**
+ * IndexedDB evidence_blobs 独立二进制对象存储记录结构
+ */
+export interface PersistedEvidenceBlobRecord {
+  id: string;
+  byteSize: number;
+  sha256Full: string | null;
+  rawFile: File | Blob;
+}
 
 /**
  * IndexedDB workspace_drafts 对象存储记录结构
@@ -37,6 +52,7 @@ export type SaveDraftResult =
       revision: number;
       savedAt: string;
       superseded: boolean;
+      blobWriteCount: number;
     }
   | {
       ok: false;
@@ -73,12 +89,54 @@ export type ClearDraftResult =
     };
 
 /**
- * 可注入的底层存储适配器接口（浏览器默认使用原生 IndexedDB，Node 测试环境可注入异步事务模拟适配器）
+ * 可注入的底层存储适配器接口（支持元数据与二进制 Blob 分离存储）
  */
 export interface WorkspaceStorageAdapter {
   getRecord(id: string): Promise<PersistedWorkspaceRecord | null>;
   putRecord(record: PersistedWorkspaceRecord): Promise<void>;
   deleteRecord(id: string): Promise<void>;
+  getBlobRecord?(id: string): Promise<PersistedEvidenceBlobRecord | null>;
+  putBlobRecord?(record: PersistedEvidenceBlobRecord): Promise<void>;
+  deleteBlobRecord?(id: string): Promise<void>;
+  clearAllBlobRecords?(): Promise<void>;
+}
+
+/**
+ * 根据文件名和 MIME 推断媒体类型与大写格式名（用于 V0.2.x 旧版草稿自动迁移）
+ */
+export function inferMediaTypeAndFormat(
+  fileName: string,
+  mimeType?: string
+): { mediaType: MediaType; fileFormat: string } {
+  const cleanName = (fileName || '').trim().toLowerCase();
+  const cleanMime = (mimeType || '').trim().toLowerCase();
+
+  if (cleanName.endsWith('.mp4') || cleanMime === 'video/mp4') {
+    return { mediaType: 'video', fileFormat: 'MP4' };
+  }
+  if (cleanName.endsWith('.mov') || cleanMime === 'video/quicktime') {
+    return { mediaType: 'video', fileFormat: 'MOV' };
+  }
+  if (cleanName.endsWith('.webm') || cleanMime === 'video/webm') {
+    return { mediaType: 'video', fileFormat: 'WEBM' };
+  }
+  if (
+    cleanName.endsWith('.jpg') ||
+    cleanName.endsWith('.jpeg') ||
+    cleanMime === 'image/jpeg'
+  ) {
+    return { mediaType: 'image', fileFormat: 'JPG' };
+  }
+  if (cleanName.endsWith('.webp') || cleanMime === 'image/webp') {
+    return { mediaType: 'image', fileFormat: 'WEBP' };
+  }
+  if (cleanName.endsWith('.gif') || cleanMime === 'image/gif') {
+    return { mediaType: 'image', fileFormat: 'GIF' };
+  }
+  if (cleanName.endsWith('.bmp') || cleanMime === 'image/bmp') {
+    return { mediaType: 'image', fileFormat: 'BMP' };
+  }
+  return { mediaType: 'image', fileFormat: 'PNG' };
 }
 
 /**
@@ -114,8 +172,8 @@ function classifyStorageError(err: unknown): {
 }
 
 /**
- * 浏览器原生 IndexedDB 存储适配器
- * 严格遵循事务完整性铁律：putRecord 与 deleteRecord 必须等待 transaction.oncomplete 触发才算真正落盘成功
+ * 浏览器原生 IndexedDB 存储适配器（V0.3.1 包含 workspace_drafts 元数据表与 evidence_blobs 二进制表）
+ * 严格遵循事务完整性铁律：所有写入与删除必须等待 transaction.oncomplete 触发才算真正落盘成功
  */
 export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
   private openDatabase(): Promise<IDBDatabase> {
@@ -141,6 +199,9 @@ export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(BLOB_STORE_NAME)) {
+          db.createObjectStore(BLOB_STORE_NAME, { keyPath: 'id' });
         }
       };
 
@@ -178,7 +239,9 @@ export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
 
         tx.onerror = () => {
           const txErr =
-            tx.error || req.error || new Error('IndexedDB read transaction failed');
+            tx.error ||
+            req.error ||
+            new Error('IndexedDB read transaction failed');
           db.close();
           reject(txErr);
         };
@@ -203,16 +266,16 @@ export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
 
-        // 在同一读写事务内先核对已存 revision，防止较慢启动的旧事务覆盖新版本记录
         const getReq = store.get(record.id);
         getReq.onsuccess = () => {
-          const existing = getReq.result as PersistedWorkspaceRecord | undefined;
+          const existing = getReq.result as
+            | PersistedWorkspaceRecord
+            | undefined;
           if (!existing || record.revision >= existing.revision) {
             store.put(record);
           }
         };
 
-        // 严禁仅凭 request.onsuccess 判定成功，必须等待 transaction.oncomplete 触发
         tx.oncomplete = () => {
           db.close();
           resolve();
@@ -246,7 +309,6 @@ export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
         const store = tx.objectStore(STORE_NAME);
         store.delete(id);
 
-        // 必须等待 transaction.oncomplete 触发才视为擦除完成
         tx.oncomplete = () => {
           db.close();
           resolve();
@@ -271,15 +333,159 @@ export class NativeIndexedDBAdapter implements WorkspaceStorageAdapter {
       }
     });
   }
+
+  async getBlobRecord(
+    id: string
+  ): Promise<PersistedEvidenceBlobRecord | null> {
+    const db = await this.openDatabase();
+    return new Promise((resolve, reject) => {
+      let resultBlob: PersistedEvidenceBlobRecord | null = null;
+      try {
+        const tx = db.transaction(BLOB_STORE_NAME, 'readonly');
+        const store = tx.objectStore(BLOB_STORE_NAME);
+        const req = store.get(id);
+
+        req.onsuccess = () => {
+          resultBlob = (req.result as PersistedEvidenceBlobRecord) ?? null;
+        };
+
+        tx.oncomplete = () => {
+          db.close();
+          resolve(resultBlob);
+        };
+
+        tx.onerror = () => {
+          const txErr =
+            tx.error ||
+            req.error ||
+            new Error('IndexedDB blob read transaction failed');
+          db.close();
+          reject(txErr);
+        };
+
+        tx.onabort = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob read transaction aborted');
+          db.close();
+          reject(txErr);
+        };
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    });
+  }
+
+  async putBlobRecord(record: PersistedEvidenceBlobRecord): Promise<void> {
+    const db = await this.openDatabase();
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(BLOB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(BLOB_STORE_NAME);
+        store.put(record);
+
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+
+        tx.onerror = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob write transaction failed');
+          db.close();
+          reject(txErr);
+        };
+
+        tx.onabort = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob write transaction aborted');
+          db.close();
+          reject(txErr);
+        };
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    });
+  }
+
+  async deleteBlobRecord(id: string): Promise<void> {
+    const db = await this.openDatabase();
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(BLOB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(BLOB_STORE_NAME);
+        store.delete(id);
+
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+
+        tx.onerror = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob delete transaction failed');
+          db.close();
+          reject(txErr);
+        };
+
+        tx.onabort = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob delete transaction aborted');
+          db.close();
+          reject(txErr);
+        };
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    });
+  }
+
+  async clearAllBlobRecords(): Promise<void> {
+    const db = await this.openDatabase();
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(BLOB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(BLOB_STORE_NAME);
+        store.clear();
+
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+
+        tx.onerror = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob clear transaction failed');
+          db.close();
+          reject(txErr);
+        };
+
+        tx.onabort = () => {
+          const txErr =
+            tx.error || new Error('IndexedDB blob clear transaction aborted');
+          db.close();
+          reject(txErr);
+        };
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    });
+  }
 }
 
 /**
- * 供 Node.js 单元测试使用的异步事务存储模拟器（模拟真实 IndexedDB 异步事务延迟、revision 冲突、底层损坏与异常抛出）
+ * 供 Node.js 单元测试使用的异步事务存储模拟器（支持 workspace_drafts 元数据表与 evidence_blobs 独立二进制表及写入计数）
  */
 export class SimulatedIndexedDBAdapter implements WorkspaceStorageAdapter {
   private store = new Map<string, PersistedWorkspaceRecord>();
+  private blobStore = new Map<string, PersistedEvidenceBlobRecord>();
   private delayByRevision: Record<number, number>;
   private simulatedFailure: 'NONE' | 'QUOTA_EXCEEDED' | 'DB_UNAVAILABLE';
+  private blobPutCount = 0;
+  private metadataPutCount = 0;
 
   constructor(options?: {
     delayByRevision?: Record<number, number>;
@@ -289,14 +495,32 @@ export class SimulatedIndexedDBAdapter implements WorkspaceStorageAdapter {
     this.simulatedFailure = options?.simulatedFailure ?? 'NONE';
   }
 
-  setSimulatedFailure(mode: 'NONE' | 'QUOTA_EXCEEDED' | 'DB_UNAVAILABLE'): void {
+  setSimulatedFailure(
+    mode: 'NONE' | 'QUOTA_EXCEEDED' | 'DB_UNAVAILABLE'
+  ): void {
     this.simulatedFailure = mode;
+  }
+
+  getBlobWriteCount(): number {
+    return this.blobPutCount;
+  }
+
+  getMetadataWriteCount(): number {
+    return this.metadataPutCount;
   }
 
   peekRawRecord(
     id: string = ACTIVE_WORKSPACE_KEY
   ): PersistedWorkspaceRecord | null {
     return this.store.get(id) ?? null;
+  }
+
+  peekBlobRecord(id: string): PersistedEvidenceBlobRecord | null {
+    return this.blobStore.get(id) ?? null;
+  }
+
+  seedRawRecord(record: PersistedWorkspaceRecord): void {
+    this.store.set(record.id, structuredCloneRecord(record));
   }
 
   private checkFailure(): void {
@@ -322,6 +546,7 @@ export class SimulatedIndexedDBAdapter implements WorkspaceStorageAdapter {
     const delayMs = this.delayByRevision[record.revision] ?? 5;
     await new Promise((r) => setTimeout(r, delayMs));
     this.checkFailure();
+    this.metadataPutCount += 1;
     this.store.set(record.id, structuredCloneRecord(record));
   }
 
@@ -330,10 +555,39 @@ export class SimulatedIndexedDBAdapter implements WorkspaceStorageAdapter {
     await new Promise((r) => setTimeout(r, 2));
     this.store.delete(id);
   }
+
+  async getBlobRecord(
+    id: string
+  ): Promise<PersistedEvidenceBlobRecord | null> {
+    this.checkFailure();
+    await new Promise((r) => setTimeout(r, 1));
+    const rec = this.blobStore.get(id);
+    return rec ? { ...rec } : null;
+  }
+
+  async putBlobRecord(record: PersistedEvidenceBlobRecord): Promise<void> {
+    this.checkFailure();
+    await new Promise((r) => setTimeout(r, 2));
+    this.checkFailure();
+    this.blobPutCount += 1;
+    this.blobStore.set(record.id, { ...record });
+  }
+
+  async deleteBlobRecord(id: string): Promise<void> {
+    this.checkFailure();
+    await new Promise((r) => setTimeout(r, 1));
+    this.blobStore.delete(id);
+  }
+
+  async clearAllBlobRecords(): Promise<void> {
+    this.checkFailure();
+    await new Promise((r) => setTimeout(r, 1));
+    this.blobStore.clear();
+  }
 }
 
 /**
- * 克隆持久化记录（保持 File / Blob 二进制无损）
+ * 克隆持久化记录（保持元数据纯净，若旧版或测试注入了内嵌 rawFile 则原样保留）
  */
 function structuredCloneRecord(
   record: PersistedWorkspaceRecord
@@ -349,15 +603,21 @@ function structuredCloneRecord(
         id: item.id,
         evidenceCode: item.evidenceCode,
         title: item.title,
+        evidenceTag: item.evidenceTag,
         category: item.category,
+        mediaType: item.mediaType,
+        fileFormat: item.fileFormat,
+        durationSeconds: item.durationSeconds,
+        previewSupported: item.previewSupported,
+        migratedFromLegacy: item.migratedFromLegacy,
         timestamp: item.timestamp,
         description: item.description,
-        rawFile: item.rawFile,
         originalFileName: item.originalFileName,
         byteSize: item.byteSize,
         sha256Full: item.sha256Full,
         sha256Short: item.sha256Short,
         isHashFallback: item.isHashFallback,
+        ...(item.rawFile !== undefined ? { rawFile: item.rawFile } : {}),
       };
       return clonedItem;
     }),
@@ -365,7 +625,7 @@ function structuredCloneRecord(
 }
 
 /**
- * 将内存中的 EvidenceItem 转换为可写入 IndexedDB 的 PersistedEvidenceItem（严格移除 previewUrl 与 integrityError）
+ * 将内存中的 EvidenceItem 转换为写入 workspace_drafts 的轻量元数据项（严格移除 previewUrl、integrityError 与大体积 rawFile）
  */
 export function serializeEvidenceItemForStorage(
   item: EvidenceItem
@@ -373,24 +633,33 @@ export function serializeEvidenceItemForStorage(
   const {
     previewUrl: _omittedPreviewUrl,
     integrityError: _omittedIntegrityError,
+    rawFile: _omittedRawFile,
     ...rest
   } = item;
   return {
     ...rest,
-    rawFile: item.rawFile,
   };
 }
 
+function buildBlobFingerprint(
+  byteSize: number,
+  sha256Full: string | null
+): string {
+  return `${byteSize}_${sha256Full ?? 'fallback'}`;
+}
+
 export const CORRUPTED_FILE_INTEGRITY_MESSAGE =
-  '本地暂存恢复校验失败：文件二进制内容或 SHA-256 指纹与保存前不一致（可能发生存储损坏），请删除并重新上传原图。';
+  '本地暂存恢复校验失败：文件二进制内容或 SHA-256 指纹与保存前不一致（可能发生存储损坏），请删除并重新上传原件。';
 
 /**
- * 带单调递增 Revision 版本锁与防竞态协调的本地持久化管理器
+ * 带单调递增 Revision 版本锁、防竞态协调与元数据/二进制 Blob 分离存储的本地持久化管理器
  */
 export class WorkspacePersistenceManager {
   private adapter: WorkspaceStorageAdapter;
   private currentRevision = 0;
   private latestTargetSnapshot: PersistedWorkspaceRecord | null = null;
+  private persistedBlobFingerprints = new Map<string, string>();
+  private blobWriteCount = 0;
 
   constructor(adapter?: WorkspaceStorageAdapter) {
     this.adapter = adapter ?? new NativeIndexedDBAdapter();
@@ -400,8 +669,15 @@ export class WorkspacePersistenceManager {
     return this.currentRevision;
   }
 
+  getBlobWriteCount(): number {
+    return this.blobWriteCount;
+  }
+
   /**
-   * 保存当前工作区草稿（防异步竞态覆盖：较慢完成的旧 revision 绝不会覆盖较新的 revision 或已清空状态）
+   * 保存当前工作区草稿：
+   * 1. 二进制文件（rawFile）仅在新增或指纹（byteSize + sha256Full）变化时写入独立 evidence_blobs 表，
+   *    用户连续编辑案件事实、证据类型标签、文字说明或调整排序时，0 次重复写入大体积视频/图片二进制！
+   * 2. 防异步竞态覆盖：较慢完成的旧 revision 绝不会覆盖较新的 revision 或已清空状态。
    */
   async saveDraft(
     facts: CaseBasicFacts,
@@ -409,6 +685,9 @@ export class WorkspacePersistenceManager {
   ): Promise<SaveDraftResult> {
     const rev = ++this.currentRevision;
     const savedAt = new Date().toISOString();
+    const supportsSeparateBlobStore =
+      typeof this.adapter.putBlobRecord === 'function' &&
+      typeof this.adapter.getBlobRecord === 'function';
 
     const record: PersistedWorkspaceRecord = {
       id: ACTIVE_WORKSPACE_KEY,
@@ -416,12 +695,41 @@ export class WorkspacePersistenceManager {
       revision: rev,
       updatedAt: savedAt,
       facts: { ...facts },
-      items: items.map(serializeEvidenceItemForStorage),
+      items: items.map((item) => {
+        const meta = serializeEvidenceItemForStorage(item);
+        return supportsSeparateBlobStore
+          ? meta
+          : { ...meta, rawFile: item.rawFile };
+      }),
     };
 
     this.latestTargetSnapshot = record;
 
     try {
+      if (supportsSeparateBlobStore && this.adapter.putBlobRecord) {
+        for (const item of items) {
+          const fingerprint = buildBlobFingerprint(
+            item.byteSize,
+            item.sha256Full
+          );
+          if (this.persistedBlobFingerprints.get(item.id) !== fingerprint) {
+            this.persistedBlobFingerprints.set(item.id, fingerprint);
+            try {
+              await this.adapter.putBlobRecord({
+                id: item.id,
+                byteSize: item.byteSize,
+                sha256Full: item.sha256Full,
+                rawFile: item.rawFile,
+              });
+              this.blobWriteCount += 1;
+            } catch (blobErr) {
+              this.persistedBlobFingerprints.delete(item.id);
+              throw blobErr;
+            }
+          }
+        }
+      }
+
       await this.adapter.putRecord(record);
 
       // 若在当前事务执行期间，已经有更新的 revision 发起（或已被 clearDraft 擦除），
@@ -429,6 +737,10 @@ export class WorkspacePersistenceManager {
       if (rev < this.currentRevision) {
         if (this.latestTargetSnapshot === null) {
           await this.adapter.deleteRecord(ACTIVE_WORKSPACE_KEY);
+          if (this.adapter.clearAllBlobRecords) {
+            await this.adapter.clearAllBlobRecords();
+          }
+          this.persistedBlobFingerprints.clear();
         } else if (this.latestTargetSnapshot.revision > rev) {
           await this.adapter.putRecord(this.latestTargetSnapshot);
         }
@@ -437,7 +749,21 @@ export class WorkspacePersistenceManager {
           revision: rev,
           savedAt,
           superseded: true,
+          blobWriteCount: this.blobWriteCount,
         };
+      }
+
+      // 仅当当前事务为最新有效 revision 时，清理已被用户删除的凭证关联二进制 Blob
+      if (supportsSeparateBlobStore && this.adapter.deleteBlobRecord) {
+        const activeIds = new Set(items.map((i) => i.id));
+        for (const cachedId of Array.from(
+          this.persistedBlobFingerprints.keys()
+        )) {
+          if (!activeIds.has(cachedId)) {
+            this.persistedBlobFingerprints.delete(cachedId);
+            await this.adapter.deleteBlobRecord(cachedId);
+          }
+        }
       }
 
       return {
@@ -445,6 +771,7 @@ export class WorkspacePersistenceManager {
         revision: rev,
         savedAt,
         superseded: false,
+        blobWriteCount: this.blobWriteCount,
       };
     } catch (err) {
       const { errorCode, userMessage } = classifyStorageError(err);
@@ -457,8 +784,9 @@ export class WorkspacePersistenceManager {
   }
 
   /**
-   * 修复 1：启动时从 IndexedDB 恢复工作区草稿，并严格对比字节大小与 SHA-256 指纹
-   * 一旦发现字节大小不一致或 SHA-256 指纹不匹配，严禁静默覆盖旧哈希，标记 integrityError 并置 hasIntegrityWarning = true
+   * 启动时从 IndexedDB 恢复工作区草稿：
+   * 1. 支持从独立 evidence_blobs 表读取大文件二进制，同时兼容 V0.2.x / V0.3.0 旧版内嵌 rawFile 自动无损迁移
+   * 2. 严格对比字节大小与 SHA-256 指纹（大视频自动走 2MB 切片流式校验），严禁静默覆盖旧哈希
    */
   async loadDraft(): Promise<LoadDraftResult> {
     try {
@@ -475,16 +803,30 @@ export class WorkspacePersistenceManager {
         this.currentRevision = record.revision;
       }
 
+      const isLegacySchema =
+        record.schemaVersion !== WORKSPACE_SCHEMA_VERSION;
       let hasIntegrityWarning = false;
       const restoredItems: EvidenceItem[] = [];
 
       for (const persisted of record.items) {
-        const rawBlobOrFile = persisted.rawFile;
+        let rawBlobOrFile: File | Blob | undefined = persisted.rawFile;
+        if (!rawBlobOrFile && this.adapter.getBlobRecord) {
+          const blobRec = await this.adapter.getBlobRecord(persisted.id);
+          if (blobRec) {
+            rawBlobOrFile = blobRec.rawFile;
+          }
+        }
+
+        const missingBlobStoreEntry = !rawBlobOrFile;
+        const safeBlobOrFile =
+          rawBlobOrFile ??
+          new Blob([], { type: 'application/octet-stream' });
+
         const rawFile =
-          rawBlobOrFile instanceof File
-            ? rawBlobOrFile
-            : new File([rawBlobOrFile], persisted.originalFileName, {
-                type: rawBlobOrFile.type || 'application/octet-stream',
+          safeBlobOrFile instanceof File
+            ? safeBlobOrFile
+            : new File([safeBlobOrFile], persisted.originalFileName, {
+                type: safeBlobOrFile.type || 'application/octet-stream',
                 lastModified: Date.now(),
               });
 
@@ -501,7 +843,8 @@ export class WorkspacePersistenceManager {
         }
 
         // 严格对比字节大小与 SHA-256 指纹（严禁静默覆盖）
-        const sizeMismatch = rawFile.size !== persisted.byteSize;
+        const sizeMismatch =
+          missingBlobStoreEntry || rawFile.size !== persisted.byteSize;
         const recomputed = await computeFileSha256(rawFile);
         const hashMismatch =
           persisted.sha256Full !== null &&
@@ -513,13 +856,43 @@ export class WorkspacePersistenceManager {
         if (sizeMismatch || hashMismatch) {
           hasIntegrityWarning = true;
           integrityError = CORRUPTED_FILE_INTEGRITY_MESSAGE;
+        } else {
+          this.persistedBlobFingerprints.set(
+            persisted.id,
+            buildBlobFingerprint(persisted.byteSize, persisted.sha256Full)
+          );
         }
+
+        const inferred = inferMediaTypeAndFormat(
+          persisted.originalFileName,
+          rawFile.type
+        );
+        const mediaType = persisted.mediaType ?? inferred.mediaType;
+        const fileFormat = persisted.fileFormat ?? inferred.fileFormat;
+        const isMissingLegacyTag = persisted.evidenceTag === undefined;
+        const evidenceTag = isMissingLegacyTag ? '' : persisted.evidenceTag;
+        const migratedFromLegacy =
+          Boolean(persisted.migratedFromLegacy) ||
+          isMissingLegacyTag ||
+          isLegacySchema;
 
         restoredItems.push({
           id: persisted.id,
           evidenceCode: persisted.evidenceCode,
           title: persisted.title,
+          evidenceTag,
           category: persisted.category,
+          mediaType,
+          fileFormat,
+          durationSeconds:
+            persisted.durationSeconds !== undefined
+              ? persisted.durationSeconds
+              : null,
+          previewSupported:
+            persisted.previewSupported !== undefined
+              ? persisted.previewSupported
+              : true,
+          migratedFromLegacy,
           timestamp: persisted.timestamp,
           description: persisted.description,
           rawFile,
@@ -555,14 +928,18 @@ export class WorkspacePersistenceManager {
   }
 
   /**
-   * 同步擦除 IndexedDB 中的工作区草稿，并推进 revision 防止在途保存任务回写
+   * 同步擦除 IndexedDB 中的工作区元数据与全部二进制 Blob，并推进 revision 防止在途保存任务回写
    */
   async clearDraft(): Promise<ClearDraftResult> {
     const rev = ++this.currentRevision;
     this.latestTargetSnapshot = null;
+    this.persistedBlobFingerprints.clear();
 
     try {
       await this.adapter.deleteRecord(ACTIVE_WORKSPACE_KEY);
+      if (this.adapter.clearAllBlobRecords) {
+        await this.adapter.clearAllBlobRecords();
+      }
       return {
         ok: true,
         revision: rev,

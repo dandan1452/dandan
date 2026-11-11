@@ -1,6 +1,6 @@
 export const CACHE_PREFIX = 'evidence-organizer-';
 export const PWA_CACHE_PREFIX = CACHE_PREFIX;
-export const PWA_CACHE_VERSION = 'v0.2.2';
+export const PWA_CACHE_VERSION = 'v0.3.3';
 export const CURRENT_CACHE_NAME = `${CACHE_PREFIX}${PWA_CACHE_VERSION}`;
 
 /**

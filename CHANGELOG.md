@@ -4,64 +4,57 @@
 
 ---
 
-## [V0.2.2] - Tauri v2 Windows 桌面安装包工程、真实图片 Magic Bytes 校验与可靠性终极加固版
+## [V0.3.3] - 最终验收收口补丁（B-01 / B-02 / ObjectURL 生命周期加固）与 26 组单测 + 6 场景 Playwright E2E 正式版
 
-### 新增与加固（Added & Hardened）
-1. **修复 A（草稿暂存可靠性重构：消除卸载异步丢失窗口期）**：
-   - 重构 `App.tsx` 自动暂存调度：当 `facts` 或 `items` 变更时，立即同步设置 `persistenceState = 'saving'` 并通过 `16ms` 极短微任务调用 `persistenceManager.saveDraft(facts, items)`，利用 `WorkspacePersistenceManager` 内置的单调递增 `revision` 锁消解高频并发，仅在最新 `revision` 的 `transaction.oncomplete` 完成时才切换为 `persistenceState = 'saved'`。
-   - 在 `beforeunload` 事件中，若检测到 `persistenceState === 'saving'` 或存在尚未完成落盘的 IndexedDB 写入事务，立即调用 `event.preventDefault(); event.returnValue = '';` 触发原生关闭确认提示，防止进程终止导致正在进行的异步事务被强杀。
-2. **修复 B（Tauri 桌面端自动禁用 Service Worker + 浏览器 PWA 相对路径兼容）**：
-   - 在 `/src/utils/pwaLogic.ts` 新增 `isTauriDesktopEnv(win)` 纯函数；在 `/src/main.tsx` 中，当处于 Tauri 桌面容器时自动跳过 Service Worker 注册并主动注销任何残留的 SW；在普通浏览器环境中使用相对路径 `new URL('./sw.js', window.location.href).pathname` 注册，并在 `vite.config.ts` 中配置 `base: './'`。
-   - 在 `/src/components/TopBarAndBanner.tsx` 中，Tauri 桌面环境下自动隐藏浏览器“安装应用”按钮并直接展示 **`Windows 桌面客户端`** 徽章。
-3. **修复 C（真实图片二进制头部 Magic Bytes 校验 + 移除 `.svg` 上传支持 + 内置模拟案例升级为真实二进制 PNG）**：
-   - 从 `/src/utils/validator.ts` 与 `/src/components/EvidenceManagerPanel.tsx` 的上传白名单中彻底移除 `.svg` 与 `image/svg+xml`。
-   - 新增 `verifyImageMagicBytes(buffer, fileName)` 纯函数，只读检视前 16 字节文件头（PNG `89 50 4E 47 0D 0A 1A 0A`、JPEG `FF D8 FF`、GIF `GIF87a/89a`、WebP `RIFF....WEBP`、BMP `BM`）并核对扩展名一致性，彻底拦截伪装改名的假图片且不改动原始文件任何字节。
-   - 升级 `/src/utils/mockCases.ts`：使用纯 TypeScript + Zlib/CRC32 生成真实合法的 RGBA `.png` 字节流替换原有的 `.svg` 模拟凭证。
-4. **完整 Tauri v2 + Windows NSIS 桌面安装包工程与自动化构建链路**：
-   - 在 `/src/utils/cryptoAndZip.ts` 新增 `saveZipBlobToUserDisk()`，优先调用 `window.showSaveFilePicker` 原生系统“另存为”对话框（捕获 `AbortError` 静默取消），不支持时平滑回退至标准下载。
-   - 扩展 `/scripts/generate-pwa-icons.mjs` 生成 `/src-tauri/icons/32x32.png`、`128x128.png`、`128x128@2x.png` 与标准 Windows `/src-tauri/icons/icon.ico`（`00 00 01 00` 头部内嵌 256×256 PNG）。
-   - 新增完整 Tauri v2 工程文件（`/src-tauri/Cargo.toml`、`build.rs`、`src/main.rs`、`src/lib.rs`、`capabilities/default.json`、`tauri.conf.json`）、GitHub Actions 云端一键生成 Windows `.exe` 工作流（`/.github/workflows/build-windows-exe.yml`）与本地一键打包脚本（`/build-windows-installer.bat`）。
-5. **单元测试扩展（13 组 -> 15 组）**：
-   - 新增套件 14（真实图片 Magic Bytes 校验、伪装图片拒绝、`.svg` 拦截与内置案例真实 `.png` 校验）与套件 15（`isTauriDesktopEnv`、Tauri 工程配置文件与 `icon.ico` 二进制头部校验）。
+### 定向修复与加固（Fixed & Hardened）
+1. **修复一（B-01）：精确区分 `AbortError` 来源（`/src/utils/cryptoAndZip.ts`）**：
+   - 将 `exportEvidenceZipToDisk()` 与 `saveZipBlobToUserDisk()` 拆分为两阶段独立 `try / catch`：
+   - 第一阶段仅包裹 `await win.showSaveFilePicker(...)`，只有文件选择器自身抛出的 `AbortError` 才返回 `{ cancelled: true }` 代表用户主动取消；
+   - 第二阶段包裹 `fileHandle.createWritable()`、`write()` 与 `close()`，在此阶段抛出的任何异常（**包括 `AbortError`！**）均判定为真实磁盘写入失败，自动调用 `await fileWritable.abort(err)` 清理半成品文件并抛出 `Error("流式导出写入磁盘失败：...")`，绝不误判为 `cancelled: true`，且绝不回退生成内存 `Blob`。
+2. **修复二（B-02）：手动修改证据编号（`evidenceCode`）与在途上传冲突修复（`/src/App.tsx`, `/src/utils/validator.ts`）**：
+   - 重构 `handleUpdateItem(id, patch)`：移除 `setItems(prev => ...)` 函数式更新器内部的协调器副作用，统一基于 `latestItemsRef.current` 同步计算 `nextSnapshot` 并更新 `latestItemsRef.current = nextSnapshot`；当检测到 `evidenceCode` 发生变更时，同步调用 `invalidateUploadsAndSync(nextSnapshot)` 递增工作区代次、作废在途上传任务并中止其 `AbortController`、以最新列表重建已提交容量与编号池；
+   - 同步规范化 `handleDeleteItem`、`handleRenumberAll`、`handleSortByTimestamp`，全部统一先基于 `latestItemsRef.current` 计算 `nextSnapshot`、更新 `latestItemsRef.current`、调用 `invalidateUploadsAndSync(nextSnapshot)` 后再执行 `setItems(nextSnapshot)`。
+3. **修复三：内置案例切换 `ObjectURL` 生命周期防泄漏加固（`/src/App.tsx`）**：
+   - 在 `handleLoadCaseOne` 与 `handleLoadCaseTwo` 入口处同步提取 `prevItemsToRevoke = latestItemsRef.current`、置空 `latestItemsRef.current = []`、调用 `invalidateUploadsAndSync([])` 并释放 `prevItemsToRevoke`；
+   - 在异步 `clearDraft()` 与 `generateMockCaseOne/Two()` 返回后、准备设置新状态前，二次检查 `latestItemsRef.current` 并释放任何不属于新案例条目的残留旧 `previewUrl`，同时确保新案例自身的 `previewUrl` 完好保留。
+4. **测试套件与 E2E 扩充（24 组 -> 26 组单测，5 场景 -> 6 场景 E2E）**：
+   - 在 `/src/utils/validator.test.ts` 新增**测试套件 25**（覆盖 B-01 全部 5 个强制子场景）与**测试套件 26**（覆盖 B-02 手动修改编号与在途上传冲突完整时序）；
+   - 在 `/scripts/playwright-v032-verify.mjs` 新增**场景 6**（真实无头 Chromium UI 手动将 `001` 改为 `002` 使在途 `002` 任务作废、后续新上传自动分配 `003` 零冲突验证）。
+
+---
+
+## [V0.3.2] - 最后一轮可靠性收口修复（P1-01 / P1-02 / P1-03）与 Playwright E2E 验证版
+
+### 修复与加固（Fixed & Hardened）
+1. **修复一（P1-01）：彻底消除流式导出失败后的危险内存回退与半成品文件残留（`/src/utils/cryptoAndZip.ts`, `/src/App.tsx`）**。
+2. **修复二（P1-02）：为回退内存 `Blob` 导出通道增加 `200MiB` 硬性容量上限拦截（`/src/utils/validator.ts`, `/src/utils/cryptoAndZip.ts`）**。
+3. **修复三（P1-03）：彻底修复“上传异步处理中点击清空/切换工作区/重新编号”的竞态漏洞（`/src/utils/validator.ts`, `/src/utils/cryptoAndZip.ts`, `/src/App.tsx`）**。
+4. **测试套件升级（22 组 -> 24 组）与可复现 Playwright E2E 脚本（`/src/utils/validator.test.ts`, `/scripts/playwright-v032-verify.mjs`）**。
+
+---
+
+## [V0.3.1] - 外部独立二审（CONDITIONAL PASS）定向修复：真流式 ZIP 导出、并发上传防竞态、阻断错误硬拦截与 IndexedDB 二进制分离版
+
+---
+
+## [V0.3.0] - 多媒体（图片/视频）统一管理、智能举证提示与新版四项式 ZIP 归档目录重构版
+
+---
+
+## [V0.2.2] - Tauri v2 Windows 桌面安装包工程、真实图片 Magic Bytes 校验与可靠性终极加固版
 
 ---
 
 ## [V0.2.1] - UI 全面重构、滚动遮挡根治与底层可靠性修复版
 
-### 修复与重构（Fixed & Refactored）
-1. **根治页面滚动遮挡缺陷（Sticky 高度从 >210px 降至严格 56px）**。
-2. **Shopify Polaris / Ant Design 风格工作台全面重构**（消除开屏红框焦虑、一键问题定位、凭证卡片技术元数据按需折叠）。
-3. **修复 6 项底层技术可靠性问题**（草稿恢复 SHA-256 严检与 `CORRUPTED_RESTORED_FILE`、SW 缓存前缀隔离 `evidence-organizer-`、SW 静态资源白名单过滤、诚实离线缓存就绪检测、启动恢复锁）。
-4. **单元测试扩展（11 组 -> 13 组）**。
-
 ---
 
 ## [V0.2.0] - 第一阶段桌面化、IndexedDB 事务暂存与深蓝专业工作台正式版
-
-### 新增功能（Added）
-1. **原生 PWA 桌面化与构建期精确预缓存（零第三方 PWA 插件依赖）**。
-2. **IndexedDB 本地自动暂存与防竞态恢复引擎（`/src/utils/workspaceStorage.ts`）**。
-3. **全局 `Ctrl+V` / `Cmd+V` 剪贴板截图粘贴支持（`/src/utils/clipboardHelper.ts`）**。
-4. **单元测试扩展（7 组 -> 11 组）**。
 
 ---
 
 ## [V0.1.1] - 外部独立审计缺陷修复与测试加固基线版
 
-### 修复与加固（Fixed & Hardened）
-1. **重构 SHA-256 降级逻辑**、**严格日历时间解析**、**纯净空白工作区启动**、**Windows 大小写不敏感归档防冲突**及 **1–7 号端到端单元测试套件**。
-
 ---
 
 ## [V0.1.0] - 第一阶段初始原型（MVP）
-
-### 初始能力（Initial MVP）
-- 实现案件基本事实录入、本地凭证上传与 SHA-256 指纹计算、确定性防错检查面板、事实时间线预览、内置双虚构测试样本加载器及本地无损 `JSZip` 打包导出。
-
----
-
-## 版本回退说明（Rollback Guide）
-
-- 若需从 `V0.2.2` 回退至 `V0.2.1` 或 `V0.1.1`：
-  1. 在浏览器开发者工具（F12 -> `Application`）中注销 `sw.js` 并清理 `EcommerceEvidenceOrganizerDB` 与 `evidence-organizer-v0.2.2` 缓存。
-  2. 核心 ZIP 导出格式（`00_*.md`、`00_*.txt`、`01_*.json`、`证据原件/`）在 `V0.2.2`、`V0.2.1`、`V0.2.0` 与 `V0.1.1` 之间保持 100% 兼容。

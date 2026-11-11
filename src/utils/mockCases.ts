@@ -2,6 +2,7 @@ import {
   CaseBasicFacts,
   EvidenceCategory,
   EvidenceItem,
+  EvidenceTagPreset,
 } from '../types/evidence';
 import { computeFileSha256 } from './cryptoAndZip';
 
@@ -59,8 +60,7 @@ function makePngChunkBytes(typeAscii: string, data: Uint8Array): Uint8Array {
 }
 
 /**
- * 修复 C：构建确定性的真实合法 PNG 二进制字节流（含 89 50 4E 47 0D 0A 1A 0A Magic Bytes + IHDR + IDAT + IEND）
- * 相同 spec 输入必定产生 100% 相同的二进制字节与 SHA-256，且 100% 通过 verifyImageMagicBytes 与 verifyPngBinaryHeader 校验
+ * 构建确定性的真实合法 PNG 二进制字节流（含 89 50 4E 47 0D 0A 1A 0A Magic Bytes + IHDR + IDAT + IEND）
  */
 export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array {
   const width = 96;
@@ -77,12 +77,10 @@ export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array 
     rawScanlines[rowOffset] = 0; // Filter type 0 (None)
     for (let x = 0; x < width; x++) {
       const px = rowOffset + 1 + x * 4;
-      // 默认白色卡片底色
       let r = 248;
       let g = 250;
       let b = 252;
 
-      // 顶部标题栏区域
       if (y < 14) {
         r = hr;
         g = hg;
@@ -92,12 +90,7 @@ export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array 
           g = bg;
           b = bb;
         }
-      } else if (
-        x === 0 ||
-        x === width - 1 ||
-        y === height - 1
-      ) {
-        // 卡片边框
+      } else if (x === 0 || x === width - 1 || y === height - 1) {
         r = 203;
         g = 213;
         b = 225;
@@ -105,12 +98,10 @@ export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array 
         (y >= 22 && y <= 26 && x >= 10 && x <= 82) ||
         (y >= 32 && y <= 36 && x >= 10 && x <= 74)
       ) {
-        // 模拟凭证文本条纹
         r = ar;
         g = ag;
         b = ab;
       } else if (y >= 44 && y <= 52 && x >= 10 && x <= 60 + (spec.seedId % 20)) {
-        // 重点核验高亮框（混入 seedId 确保不同样本字节与视觉特征唯一）
         r = br;
         g = bg;
         b = bb;
@@ -127,7 +118,6 @@ export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array 
     }
   }
 
-  // 使用标准 Zlib 非压缩存储块封装（兼容低于 65535 字节的任意扫描线数据，零平台差异）
   const rawLen = rawScanlines.length;
   const zlibStream = new Uint8Array(2 + 5 + rawLen + 4);
   zlibStream[0] = 0x78; // CMF
@@ -181,12 +171,92 @@ export function createDeterministicPngBytes(spec: SyntheticPngSpec): Uint8Array 
 }
 
 /**
+ * V0.3.0 新增：构建确定性的合法 MP4 (ISO Base Media ftypisom) 二进制字节流
+ */
+export function createDeterministicMp4Bytes(
+  seedId = 301,
+  payloadLength = 256
+): Uint8Array {
+  const totalLen = Math.max(64, payloadLength);
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  // Box 1: ftyp (24 bytes): [0..3]=24, [4..7]='ftyp', [8..11]='isom', [12..15]=0x200, [16..19]='isom', [20..23]='mp42'
+  view.setUint32(0, 24, false);
+  const ftypHeader = 'ftypisom\x00\x00\x02\x00isommp42';
+  for (let i = 0; i < ftypHeader.length; i++) {
+    out[4 + i] = ftypHeader.charCodeAt(i);
+  }
+  // Box 2: mdat (remaining bytes)
+  const mdatSize = totalLen - 24;
+  view.setUint32(24, mdatSize, false);
+  out[28] = 'm'.charCodeAt(0);
+  out[29] = 'd'.charCodeAt(0);
+  out[30] = 'a'.charCodeAt(0);
+  out[31] = 't'.charCodeAt(0);
+  for (let i = 32; i < totalLen; i++) {
+    out[i] = (seedId + i * 31) & 0xff;
+  }
+  return out;
+}
+
+/**
+ * V0.3.0 新增：构建确定性的合法 QuickTime MOV (ftypqt  ) 二进制字节流
+ */
+export function createDeterministicMovBytes(
+  seedId = 401,
+  payloadLength = 256
+): Uint8Array {
+  const totalLen = Math.max(64, payloadLength);
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 20, false);
+  const movHeader = 'ftypqt  \x20\x05\x03\x00qt  ';
+  for (let i = 0; i < movHeader.length; i++) {
+    out[4 + i] = movHeader.charCodeAt(i);
+  }
+  const mdatSize = totalLen - 20;
+  view.setUint32(20, mdatSize, false);
+  out[24] = 'm'.charCodeAt(0);
+  out[25] = 'd'.charCodeAt(0);
+  out[26] = 'a'.charCodeAt(0);
+  out[27] = 't'.charCodeAt(0);
+  for (let i = 28; i < totalLen; i++) {
+    out[i] = (seedId + i * 17) & 0xff;
+  }
+  return out;
+}
+
+/**
+ * V0.3.0 新增：构建确定性的合法 WebM (EBML 1A 45 DF A3) 二进制字节流
+ */
+export function createDeterministicWebmBytes(
+  seedId = 501,
+  payloadLength = 256
+): Uint8Array {
+  const totalLen = Math.max(64, payloadLength);
+  const out = new Uint8Array(totalLen);
+  // EBML Magic Header: 1A 45 DF A3
+  out[0] = 0x1a;
+  out[1] = 0x45;
+  out[2] = 0xdf;
+  out[3] = 0xa3;
+  // DocType 'webm'
+  const ebmlMeta = [0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d];
+  out.set(ebmlMeta, 4);
+  for (let i = 16; i < totalLen; i++) {
+    out[i] = (seedId + i * 23) & 0xff;
+  }
+  return out;
+}
+
+/**
  * 根据确定性 PNG 字节流生成原始 File 对象并计算其精确字节数与 SHA-256 指纹
  */
 async function buildEvidenceItemFromPngBytes(params: {
   id: string;
   evidenceCode: string;
   title: string;
+  evidenceTag: EvidenceTagPreset;
   category: EvidenceCategory;
   timestamp: string;
   description: string;
@@ -219,7 +289,13 @@ async function buildEvidenceItemFromPngBytes(params: {
     id: params.id,
     evidenceCode: params.evidenceCode,
     title: params.title,
+    evidenceTag: params.evidenceTag,
     category: params.category,
+    mediaType: 'image',
+    fileFormat: 'PNG',
+    durationSeconds: null,
+    previewSupported: true,
+    migratedFromLegacy: false,
     timestamp: params.timestamp,
     description: params.description,
     rawFile,
@@ -250,7 +326,7 @@ export function createEmptyCaseFacts(): CaseBasicFacts {
 
 /**
  * 按钮 1：加载【案例一：完整正常纠纷（虚构测试）】
- * 包含完整的案件基本事实 + 3 张不同二进制内容、按时间升序排列、编号无冲突（E01, E02, E03）的真实 PNG 测试凭证
+ * 包含完整的案件基本事实 + 3 张不同二进制内容、按时间升序排列、编号无冲突（001, 002, 003）、均已配置 11 项标准证据标签的真实 PNG 测试凭证
  */
 export async function generateMockCaseOne(): Promise<{
   facts: CaseBasicFacts;
@@ -262,7 +338,7 @@ export async function generateMockCaseOne(): Promise<{
     platformAndDisputeType: '退货调包/少件争议',
     disputeAmount: '1299.00',
     coreFactsDescription:
-      '【虚构测试案例】买家于 2026-05-01 下单购买无线降噪耳机一副（SN码末尾：8821）。我方仓库于当日 14:15 在高清监控下完成核验封箱并发出（见凭证 E01）。物流显示买家于 2026-05-03 11:20 本人签收后发起退货退款。我方于 2026-05-05 16:40 在拆包监控台当面拆验退回包裹（见凭证 E02、E03），发现退回包裹重量仅 65g（发货重量 480g），且盒内仅有一条非本店销售的旧数据线，属于典型退货少件/调包情形。',
+      '【虚构测试案例】买家于 2026-05-01 下单购买无线降噪耳机一副（SN码末尾：8821）。我方仓库于当日 14:15 在高清监控下完成核验封箱并发出（见凭证 001）。物流显示买家于 2026-05-03 11:20 本人签收后发起退货退款。我方于 2026-05-05 16:40 在拆包监控台当面拆验退回包裹（见凭证 002、003），发现退回包裹重量仅 65g（发货重量 480g），且盒内仅有一条非本店销售的旧数据线，属于典型退货少件/调包情形。',
     claimDemand:
       '请求平台核实发货封箱监控与退货拆包称重底单，驳回买家不合理退款申请，维护商家正常经营权益。',
     isMockTestCase: true,
@@ -292,8 +368,9 @@ export async function generateMockCaseOne(): Promise<{
 
   const item1 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c1-item-1',
-    evidenceCode: 'E01',
+    evidenceCode: '001',
     title: '发货前打包监控与出库称重截图',
+    evidenceTag: '出库打包照片',
     category: '发货打包/验货凭证',
     timestamp: '2026-05-01T14:15',
     description:
@@ -304,8 +381,9 @@ export async function generateMockCaseOne(): Promise<{
 
   const item2 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c1-item-2',
-    evidenceCode: 'E02',
+    evidenceCode: '002',
     title: '去程签收底单与退货揽收重量对比记录',
+    evidenceTag: '物流揽收记录',
     category: '物流与签收底单',
     timestamp: '2026-05-03T11:20',
     description:
@@ -316,8 +394,9 @@ export async function generateMockCaseOne(): Promise<{
 
   const item3 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c1-item-3',
-    evidenceCode: 'E03',
+    evidenceCode: '003',
     title: '退货拆包验货监控与内件实物对比图',
+    evidenceTag: '退货开箱照片',
     category: '商品实物对比图',
     timestamp: '2026-05-05T16:40',
     description:
@@ -334,7 +413,7 @@ export async function generateMockCaseOne(): Promise<{
 
 /**
  * 按钮 2：加载【案例二：含重复凭证与缺失项（虚构测试）】
- * 故意制造 4 类典型异常，且全部使用真实合法的 PNG 二进制文件
+ * 故意制造典型异常，且全部使用真实合法的 PNG 二进制文件
  */
 export async function generateMockCaseTwo(): Promise<{
   facts: CaseBasicFacts;
@@ -346,7 +425,7 @@ export async function generateMockCaseTwo(): Promise<{
     platformAndDisputeType: '收货后仅退款争议',
     disputeAmount: '368.00',
     coreFactsDescription:
-      '【虚构测试-异常样本】本测试案例专门用于检验确定性防错引擎的拦截能力：包含“第1项与第3项证据编号同为E01”、“第2项与第4项凭证二进制文件完全重复（相同SHA-256）”、“第3项缺失发生时间与具体说明（验证【未填写】铁律）”以及“第1项时间晚于第2项（时间线倒置）”。',
+      '【虚构测试-异常样本】本测试案例专门用于检验确定性防错引擎的拦截能力：包含“第1项与第3项证据编号同为001”、“第2项与第4项凭证二进制文件完全重复（相同SHA-256）”、“第3项缺失发生时间与具体说明（验证【未填写】铁律）”以及“第1项时间晚于第2项（时间线倒置）”。',
     claimDemand:
       '用于测试整理器的高危错误（红色）与完整性提醒（橙色）实时校验及防覆盖导出逻辑。',
     isMockTestCase: true,
@@ -377,8 +456,9 @@ export async function generateMockCaseTwo(): Promise<{
 
   const item1 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c2-item-1',
-    evidenceCode: 'E01', // 与第 3 项重复
+    evidenceCode: '001', // 与第 3 项重复
     title: '买家旺旺承认已收到货聊天记录',
+    evidenceTag: '聊天记录截图',
     category: '聊天沟通记录',
     timestamp: '2026-05-04T18:30', // 晚于第 2 项（2026-05-02T09:15），触发时间线倒置
     description:
@@ -389,8 +469,9 @@ export async function generateMockCaseTwo(): Promise<{
 
   const item2 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c2-item-2',
-    evidenceCode: 'E02',
+    evidenceCode: '002',
     title: '物流派件入柜及取件码签收底单',
+    evidenceTag: '物流揽收记录',
     category: '物流与签收底单',
     timestamp: '2026-05-02T09:15',
     description:
@@ -401,8 +482,9 @@ export async function generateMockCaseTwo(): Promise<{
 
   const item3 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c2-item-3',
-    evidenceCode: 'E01', // 故意与第 1 项重复设为 E01
+    evidenceCode: '001', // 故意与第 1 项重复设为 001
     title: '订单详情与交易快照凭证',
+    evidenceTag: '平台页面截图',
     category: '订单与交易快照',
     timestamp: '', // 故意留空，触发缺失时间告警
     description: '', // 故意留空，触发缺失具体说明告警，并在预览区显示【未填写】
@@ -412,8 +494,9 @@ export async function generateMockCaseTwo(): Promise<{
 
   const item4 = await buildEvidenceItemFromPngBytes({
     id: 'mock-c2-item-4',
-    evidenceCode: 'E04',
+    evidenceCode: '004',
     title: '二次误传的丰巢签收底单副本',
+    evidenceTag: '物流揽收记录',
     category: '物流与签收底单',
     timestamp: '2026-05-04T20:00',
     description:

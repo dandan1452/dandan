@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "电商售后举证资料整理器",
-  "version": "0.2.2",
+  "version": "0.3.3",
   "identifier": "com.aftersales.evidence.organizer",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "电商售后举证资料整理器 V0.2.2（纯本地离线版）",
+        "title": "电商售后举证资料整理器 V0.3.3（纯本地离线版）",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,

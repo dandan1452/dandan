@@ -13,6 +13,35 @@ export const DISPUTE_TYPE_PRESETS: DisputeTypePreset[] = [
   '其他售后纠纷',
 ];
 
+export type MediaType = 'image' | 'video';
+
+export type EvidenceTagPreset =
+  | '出库打包照片'
+  | '出库打包视频'
+  | '发货称重图'
+  | '物流揽收记录'
+  | '退货开箱照片'
+  | '退货开箱视频'
+  | '退货称重图'
+  | '商品状态照片'
+  | '聊天记录截图'
+  | '平台页面截图'
+  | '其他';
+
+export const EVIDENCE_TAG_PRESETS: EvidenceTagPreset[] = [
+  '出库打包照片',
+  '出库打包视频',
+  '发货称重图',
+  '物流揽收记录',
+  '退货开箱照片',
+  '退货开箱视频',
+  '退货称重图',
+  '商品状态照片',
+  '聊天记录截图',
+  '平台页面截图',
+  '其他',
+];
+
 export type EvidenceCategory =
   | '订单与交易快照'
   | '聊天沟通记录'
@@ -43,12 +72,18 @@ export interface CaseBasicFacts {
 
 export interface EvidenceItem {
   id: string; // 内部唯一 UUID，用于 React key 与操作索引
-  evidenceCode: string; // 证据编号，如 E01, E02（允许用户手动修改）
-  title: string; // 证据名称/标题（必填）
-  category: EvidenceCategory; // 凭证分类
+  evidenceCode: string; // 证据编号，统一支持 3 位序号如 001, 002（兼容旧版 E01，允许用户手动修改）
+  title: string; // 证据名称/标题（默认使用去扩展名的原始文件名，允许修改）
+  evidenceTag?: EvidenceTagPreset | string; // 证据类型标签（支持 11 项预设下拉选择，选“其他”时允许保留“其他”或输入自定义标签文本；旧草稿升级时迁移为 "" 待补全）
+  category: EvidenceCategory; // 向下兼容旧版分类字段
+  mediaType?: MediaType; // 媒体类型：'image' | 'video'（默认 'image'）
+  fileFormat?: string; // 真实文件格式标识：'JPG' | 'PNG' | 'WEBP' | 'GIF' | 'BMP' | 'MP4' | 'MOV' | 'WEBM'
+  durationSeconds?: number | null; // 视频时长（秒），图片或无法解析时为 null
+  previewSupported?: boolean; // 当前 WebView/浏览器是否支持直接解码预览该视频
+  migratedFromLegacy?: boolean; // 是否从 V0.2.x 旧版草稿自动迁移而来
   timestamp: string; // 对应发生时间 YYYY-MM-DDTHH:mm 或 YYYY-MM-DD HH:mm
-  description: string; // 证据具体说明（必填）
-  rawFile: File; // 原始 File 对象引用（严禁经过 Canvas 重绘或二次压缩，不保存冗余 rawBuffer）
+  description: string; // 证据具体说明（选填，未填在导出目录中记为【未填写】）
+  rawFile: File; // 原始 File 对象引用（严禁经过二次重编码或压缩，不保存冗余 rawBuffer）
   previewUrl: string; // URL.createObjectURL(file) 本地预览地址
   originalFileName: string; // 原始文件名
   byteSize: number; // 精确字节大小 (file.size)
@@ -69,6 +104,7 @@ export type IssueCode =
   | 'DUPLICATE_FILE_HASH'
   | 'DUPLICATE_EVIDENCE_CODE'
   | 'HASH_CHECK_UNAVAILABLE'
+  | 'MISSING_EVIDENCE_TAG'
   | 'MISSING_EVIDENCE_TITLE'
   | 'MISSING_EVIDENCE_DESCRIPTION'
   | 'MISSING_EVIDENCE_TIMESTAMP'

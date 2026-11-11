@@ -22,6 +22,7 @@ import {
 } from '../types/evidence';
 import {
   buildChronologicalTimeline,
+  evaluateExportGate,
   formatDisplaySha256,
   formatDisplayTimestamp,
   formatExactBytes,
@@ -50,7 +51,7 @@ interface ValidationAndExportPanelProps {
   setConfirmModalOpen: (open: boolean) => void;
 }
 
-type PreviewTab = 'timeline' | 'indexTable' | 'markdownRaw';
+type PreviewTab = 'timeline' | 'indexTable' | 'catalogRaw';
 
 function resolveIssueTargetSelector(issue: ValidationIssue): string {
   switch (issue.code) {
@@ -61,6 +62,11 @@ function resolveIssueTargetSelector(issue: ValidationIssue): string {
     case 'MISSING_CORE_FACTS':
       return '#textarea-core-facts';
     case 'EMPTY_EVIDENCE_LIST':
+      return '#section-evidence';
+    case 'MISSING_EVIDENCE_TAG':
+      if (issue.relatedEvidenceIds && issue.relatedEvidenceIds.length > 0) {
+        return `#tag-${issue.relatedEvidenceIds[0]}`;
+      }
       return '#section-evidence';
     default:
       if (issue.relatedEvidenceIds && issue.relatedEvidenceIds.length > 0) {
@@ -94,7 +100,7 @@ export const ValidationAndExportPanel: React.FC<
   const [activeTab, setActiveTab] = useState<PreviewTab>('timeline');
 
   const chronologicalItems = buildChronologicalTimeline(items);
-  const { markdownContent } = generateArchiveDocuments(
+  const { catalogTxtContent } = generateArchiveDocuments(
     facts,
     items,
     validation,
@@ -102,17 +108,24 @@ export const ValidationAndExportPanel: React.FC<
     '实时本地预览'
   );
 
+  const exportGate = evaluateExportGate(validation, items.length);
   const showCalmReadyGuide = isWorkspaceEmpty && !validationTriggered;
+  const missingDescriptionCount = items.filter(
+    (item) => !item.description || item.description.trim() === ''
+  ).length;
+  const missingTagCount = items.filter(
+    (item) => !item.evidenceTag || item.evidenceTag.trim() === ''
+  ).length;
 
   const handleExportButtonClick = () => {
     onTriggerValidation();
     if (items.length === 0) {
       return;
     }
-    if (!validation.isClean) {
-      setConfirmModalOpen(true);
-    } else {
+    if (exportGate.canExportDirectly) {
       void onExecuteZipExport();
+    } else {
+      setConfirmModalOpen(true);
     }
   };
 
@@ -133,7 +146,7 @@ export const ValidationAndExportPanel: React.FC<
               03. 合规核验与无损资料包导出
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              基于确定性规则与 SHA-256 字节校验，自动生成索引文件。
+              基于确定性规则与 SHA-256 字节校验，自动生成四项式标准归档包。
             </p>
           </div>
           {!showCalmReadyGuide && (
@@ -184,12 +197,14 @@ export const ValidationAndExportPanel: React.FC<
               </li>
               <li className="flex items-center gap-2">
                 <span className="text-slate-400 font-mono">○</span>
-                <span>上传或按 Ctrl+V 粘贴至少 1 张原始凭证截图</span>
+                <span>
+                  上传本地图片（≤20MB）或视频（≤200MB），并选择证据类型标签
+                </span>
               </li>
               <li className="flex items-center gap-2">
                 <span className="text-slate-400 font-mono">○</span>
                 <span>
-                  系统将自动完成防重校验、时间线排序与 ZIP 索引生成
+                  一键导出含 00_阅读说明、01_基本事实、02_证据目录与 03_证据材料/ 的无损 ZIP 包
                 </span>
               </li>
             </ul>
@@ -203,7 +218,7 @@ export const ValidationAndExportPanel: React.FC<
                 全部核验通过（0 个错误，0 个警告）
               </p>
               <p className="text-xs text-emerald-800 mt-1 leading-relaxed">
-                案件必填事实完整、全部 {items.length} 份凭证 SHA-256 哈希无重复、编号唯一且时间线顺序正常，可直接导出无损 ZIP 资料包。
+                案件必填事实完整、全部 {items.length} 份凭证已设置证据标签、SHA-256 哈希无重复、编号唯一且时间线顺序正常，可直接导出无损 ZIP 资料包。
               </p>
             </div>
           </div>
@@ -226,7 +241,7 @@ export const ValidationAndExportPanel: React.FC<
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded cursor-pointer"
                     >
                       <Hash className="w-3 h-3" />
-                      <span>一键重编 E01..En</span>
+                      <span>一键重编 001..N</span>
                     </button>
                   )}
                 </div>
@@ -320,6 +335,22 @@ export const ValidationAndExportPanel: React.FC<
 
         {/* Prominent Export Primary CTA Area */}
         <div className="mt-5 pt-4 border-t border-slate-100">
+          {items.length > 0 &&
+            (missingDescriptionCount > 0 || missingTagCount > 0) && (
+              <div className="mb-3 p-2.5 bg-amber-50/70 border border-amber-200 text-amber-900 rounded-lg text-xs leading-relaxed space-y-1">
+                {missingTagCount > 0 && (
+                  <div className="text-red-800 font-medium">
+                    • 当前有 <strong>{missingTagCount}</strong> 份证据尚未选择“证据类型标签”（必填阻断项，补齐后方可导出 ZIP）。
+                  </div>
+                )}
+                {missingDescriptionCount > 0 && (
+                  <div>
+                    • 当前有 <strong>{missingDescriptionCount}</strong> 份证据未填写文字说明（允许导出，目录中将标记为【未填写】）
+                  </div>
+                )}
+              </div>
+            )}
+
           {exportErrorMessage && (
             <div
               role="alert"
@@ -363,12 +394,15 @@ export const ValidationAndExportPanel: React.FC<
             </span>
           </button>
           <p className="mt-2 text-center text-xs text-slate-500">
-            内含原始无损凭证图片 + 事实时间线索引 (.md / .txt / .json)
+            内含 00_阅读说明.txt + 01_案件基本事实说明.txt + 02_证据目录.txt + 03_证据材料/
+          </p>
+          <p className="mt-1 text-center text-[11px] text-slate-400">
+            流式直写模式（桌面端 / Chromium 另存为）支持最高 500MB；普通浏览器内存 Blob 降级模式建议单次导出 ≤ 200MB
           </p>
         </div>
       </section>
 
-      {/* Module E: Segmented Tabs Preview (时间线视图 | 索引表 | Markdown 预览) */}
+      {/* Module E: Segmented Tabs Preview (时间线视图 | 索引表 | 02_证据目录预览) */}
       <section
         id="section-timeline"
         aria-labelledby="heading-timeline-export"
@@ -380,7 +414,7 @@ export const ValidationAndExportPanel: React.FC<
               id="heading-timeline-export"
               className="text-base font-semibold text-slate-900"
             >
-              04. 归档索引实时预览
+              04. 归档目录实时预览
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               未填写字段严格显示为【未填写】，绝不编造事实。
@@ -420,22 +454,22 @@ export const ValidationAndExportPanel: React.FC<
               }`}
             >
               <Table2 className="w-3.5 h-3.5 text-[#2563EB]" />
-              <span>索引表</span>
+              <span>证据清单</span>
             </button>
 
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === 'markdownRaw'}
-              onClick={() => setActiveTab('markdownRaw')}
+              aria-selected={activeTab === 'catalogRaw'}
+              onClick={() => setActiveTab('catalogRaw')}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'markdownRaw'
+                activeTab === 'catalogRaw'
                   ? 'bg-white text-slate-900 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <FileText className="w-3.5 h-3.5 text-[#2563EB]" />
-              <span>Markdown 预览</span>
+              <span>02_证据目录.txt</span>
             </button>
           </div>
         </div>
@@ -484,7 +518,7 @@ export const ValidationAndExportPanel: React.FC<
           <div className="space-y-2.5">
             {chronologicalItems.length === 0 ? (
               <div className="text-xs text-slate-500 text-center py-6 bg-slate-50/60 rounded-lg border border-slate-200/80">
-                上传凭证后将在此实时串联“事实时间线 + 对应证据编号 + 证据说明”。
+                上传图片或视频凭证后将在此实时串联“事实时间线 + 证据类型标签 + 证明说明”。
               </div>
             ) : (
               <ol className="space-y-2.5">
@@ -498,6 +532,10 @@ export const ValidationAndExportPanel: React.FC<
                     item.sha256Short,
                     item.isHashFallback
                   );
+                  const effectiveTag =
+                    item.evidenceTag && item.evidenceTag.trim() !== ''
+                      ? item.evidenceTag.trim()
+                      : '【未分类】';
 
                   return (
                     <li
@@ -508,6 +546,9 @@ export const ValidationAndExportPanel: React.FC<
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono font-semibold text-[#2563EB]">
                             [{formatStrictField(item.evidenceCode)}]
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[11px] font-medium bg-blue-50 text-blue-800 border border-blue-200 rounded">
+                            {effectiveTag}
                           </span>
                           <span className="font-medium text-slate-900">
                             {formatStrictField(item.title)}
@@ -528,7 +569,7 @@ export const ValidationAndExportPanel: React.FC<
                         {formatStrictField(item.description)}
                       </div>
                       <div className="mt-1.5 text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-x-2">
-                        <span>证据原件/{archiveFile}</span>
+                        <span>03_证据材料/{archiveFile}</span>
                         <span>·</span>
                         <span>SHA-256: {shortHashDisplay}</span>
                       </div>
@@ -547,9 +588,11 @@ export const ValidationAndExportPanel: React.FC<
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
                   <th className="py-2.5 px-3 whitespace-nowrap">编号</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">名称/分类</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">
+                    类型标签 / 名称
+                  </th>
                   <th className="py-2.5 px-3 whitespace-nowrap">发生时间</th>
-                  <th className="py-2.5 px-3">具体说明</th>
+                  <th className="py-2.5 px-3">文字说明</th>
                   <th className="py-2.5 px-3 text-right whitespace-nowrap">
                     大小 / SHA-256
                   </th>
@@ -571,15 +614,19 @@ export const ValidationAndExportPanel: React.FC<
                       item.sha256Short,
                       item.isHashFallback
                     );
+                    const effectiveTag =
+                      item.evidenceTag && item.evidenceTag.trim() !== ''
+                        ? item.evidenceTag.trim()
+                        : '【未分类】';
                     return (
                       <tr key={item.id} className="hover:bg-slate-50">
                         <td className="py-2 px-3 font-mono font-semibold text-[#2563EB] whitespace-nowrap">
                           {formatStrictField(item.evidenceCode)}
                         </td>
                         <td className="py-2 px-3 font-medium text-slate-900">
-                          {formatStrictField(item.title)}
+                          <div>{effectiveTag}</div>
                           <div className="text-[11px] text-slate-500 font-normal">
-                            {item.category}
+                            {formatStrictField(item.title)}
                           </div>
                         </td>
                         <td className="py-2 px-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
@@ -603,11 +650,11 @@ export const ValidationAndExportPanel: React.FC<
           </div>
         )}
 
-        {/* Tab 3: Raw Markdown Preview */}
-        {activeTab === 'markdownRaw' && (
+        {/* Tab 3: Raw 02_证据目录.txt Preview */}
+        {activeTab === 'catalogRaw' && (
           <div>
             <pre className="bg-slate-900 text-slate-100 p-4 rounded-lg text-xs font-mono overflow-x-auto max-h-96 leading-relaxed">
-              {markdownContent}
+              {catalogTxtContent}
             </pre>
           </div>
         )}
@@ -616,12 +663,12 @@ export const ValidationAndExportPanel: React.FC<
         <div className="mt-4 pt-3 border-t border-slate-100 flex items-center gap-2 text-xs text-slate-500">
           <FolderArchive className="w-4 h-4 text-slate-400 shrink-0" />
           <span>
-            ZIP 包结构：00_举证事实时间线与证据索引 (.md/.txt) + 01_结构化归档元数据.json + 证据原件/ ({items.length} 份)
+            ZIP 包结构：00_阅读说明.txt + 01_案件基本事实说明.txt + 02_证据目录.txt + 03_证据材料/ ({items.length} 份)
           </span>
         </div>
       </section>
 
-      {/* Confirmation Modal when Exporting with Errors / Warnings */}
+      {/* Modal when Exporting with Blocking Errors vs Warning-Only Confirmation */}
       {confirmModalOpen && (
         <div
           role="dialog"
@@ -634,101 +681,161 @@ export const ValidationAndExportPanel: React.FC<
             className="bg-white rounded-xl max-w-xl w-full p-5 shadow-xl border border-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-4 pb-3 mb-3 border-b border-slate-200">
-              <div className="flex items-center gap-2 text-amber-800">
-                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
-                <h3
-                  id="modal-export-confirm-title"
-                  className="text-base font-semibold text-slate-900"
-                >
-                  存在未解决的缺失或冲突项 — 导出前核对确认
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setConfirmModalOpen(false)}
-                aria-label="关闭导出确认弹窗"
-                className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="text-xs text-slate-700 space-y-3 max-h-[55vh] overflow-y-auto pr-1">
-              <p className="leading-relaxed">
-                当前工作区存在{' '}
-                <strong className="text-red-600">
-                  {validation.errors.length} 个阻断性错误
-                </strong>{' '}
-                和{' '}
-                <strong className="text-amber-700">
-                  {validation.warnings.length} 个完整性提醒
-                </strong>
-                。如您选择继续导出：
-              </p>
-              <ul className="list-disc pl-5 space-y-1 text-slate-600">
-                <li>
-                  所有未填写字段将在索引文件中如实记录为{' '}
-                  <strong className="text-slate-900">【未填写】</strong>；
-                </li>
-                <li>
-                  重复编号的凭证将自动附加{' '}
-                  <code className="font-mono bg-slate-100 px-1 rounded">
-                    _dup2
-                  </code>{' '}
-                  防覆盖后缀；
-                </li>
-                <li>
-                  上述未解决项将如实写入《00_举证事实时间线与证据索引》核对摘要。
-                </li>
-              </ul>
-
-              {validation.errors.length > 0 && (
-                <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg p-3 space-y-1">
-                  <div className="font-semibold text-red-900">
-                    阻断性错误（{validation.errors.length} 项）：
+            {exportGate.isStrictlyBlocked ? (
+              /* 分支 1：存在阻断性错误（hasBlockingErrors === true）——严格拦截，绝不渲染【知情并继续导出 ZIP】按钮 */
+              <>
+                <div className="flex items-center justify-between gap-4 pb-3 mb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-2 text-red-700">
+                    <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
+                    <h3
+                      id="modal-export-confirm-title"
+                      className="text-base font-semibold text-slate-900"
+                    >
+                      ⛔ 存在阻断性错误 — 需修正后方可导出
+                    </h3>
                   </div>
-                  {validation.errors.map((err) => (
-                    <div key={err.id} className="text-red-800">
-                      • {err.title}：{err.message}
-                    </div>
-                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModalOpen(false)}
+                    aria-label="关闭导出阻断弹窗"
+                    className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
-              )}
 
-              {validation.warnings.length > 0 && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 space-y-1">
-                  <div className="font-semibold text-amber-900">
-                    完整性提醒（{validation.warnings.length} 项）：
+                <div className="text-xs text-slate-700 space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+                  <p className="leading-relaxed">
+                    当前工作区存在{' '}
+                    <strong className="text-red-600">
+                      {validation.errors.length} 个阻断性错误
+                    </strong>
+                    （如未选择证据类型标签、案件核心必填项缺失、重复 SHA-256 文件、重复证据编号或暂存恢复文件损坏）。为保障归档证据链合法有效，请先修正以下阻断项后再执行导出：
+                  </p>
+
+                  <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg p-3 space-y-1.5">
+                    <div className="font-semibold text-red-900">
+                      待修正的阻断性错误（{validation.errors.length} 项）：
+                    </div>
+                    {validation.errors.map((err) => (
+                      <div key={err.id} className="text-red-800">
+                        • <strong>{err.title}</strong>：{err.message}
+                      </div>
+                    ))}
                   </div>
-                  {validation.warnings.map((warn) => (
-                    <div key={warn.id} className="text-amber-800">
-                      • {warn.title}：{warn.message}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
 
-            <div className="mt-5 pt-3 border-t border-slate-200 flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setConfirmModalOpen(false)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-              >
-                返回修改补充
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmModalOpen(false);
-                  void onExecuteZipExport();
-                }}
-                className="px-4 py-2 text-xs font-medium text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors cursor-pointer"
-              >
-                知情并继续导出 ZIP
-              </button>
-            </div>
+                  {validation.warnings.length > 0 && (
+                    <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 space-y-1">
+                      <div className="font-semibold text-amber-900">
+                        同时存在完整性提醒（{validation.warnings.length} 项，非阻断）：
+                      </div>
+                      {validation.warnings.map((warn) => (
+                        <div key={warn.id} className="text-amber-800">
+                          • {warn.title}：{warn.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-5 pt-3 border-t border-slate-200 flex items-center justify-end gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmModalOpen(false);
+                      if (validation.errors.length > 0) {
+                        onLocateIssue(
+                          resolveIssueTargetSelector(validation.errors[0])
+                        );
+                      }
+                    }}
+                    className="px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors cursor-pointer"
+                  >
+                    返回定位并修正错误
+                  </button>
+                </div>
+              </>
+            ) : (
+              /* 分支 2：0 个阻断性错误，仅存在完整性提醒（warnings.length > 0）——允许用户知情确认后继续导出 */
+              <>
+                <div className="flex items-center justify-between gap-4 pb-3 mb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-2 text-amber-800">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+                    <h3
+                      id="modal-export-confirm-title"
+                      className="text-base font-semibold text-slate-900"
+                    >
+                      存在完整性提醒项 — 导出前核对确认
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModalOpen(false)}
+                    aria-label="关闭导出确认弹窗"
+                    className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="text-xs text-slate-700 space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+                  <p className="leading-relaxed">
+                    当前工作区已通过全部阻断性校验（0 个阻断错误），但存在{' '}
+                    <strong className="text-amber-700">
+                      {validation.warnings.length} 个完整性提醒
+                    </strong>
+                    。如您选择继续导出：
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1 text-slate-600">
+                    <li>
+                      所有未填写的选填字段将在 01_案件基本事实说明.txt 与 02_证据目录.txt 中如实记录为{' '}
+                      <strong className="text-slate-900">【未填写】</strong>；
+                    </li>
+                    <li>
+                      上述完整性提醒将如实写入归档核对摘要。
+                    </li>
+                  </ul>
+
+                  {validation.warnings.length > 0 && (
+                    <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 space-y-1">
+                      <div className="font-semibold text-amber-900">
+                        完整性提醒（{validation.warnings.length} 项）：
+                      </div>
+                      {missingDescriptionCount > 0 && (
+                        <div className="font-semibold text-amber-950">
+                          • 当前有 {missingDescriptionCount} 份证据未填写文字说明（允许导出，目录中将标记为【未填写】）
+                        </div>
+                      )}
+                      {validation.warnings.map((warn) => (
+                        <div key={warn.id} className="text-amber-800">
+                          • {warn.title}：{warn.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-5 pt-3 border-t border-slate-200 flex items-center justify-end gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModalOpen(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                  >
+                    返回修改补充
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmModalOpen(false);
+                      void onExecuteZipExport();
+                    }}
+                    className="px-4 py-2 text-xs font-medium text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors cursor-pointer"
+                  >
+                    知情并继续导出 ZIP
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -292,7 +292,7 @@ export const TopBarAndBanner: React.FC<TopBarAndBannerProps> = ({
               电商售后举证资料整理器
             </span>
             <span className="px-2 py-0.5 text-xs font-mono font-medium bg-blue-500/25 text-blue-100 border border-blue-400/35 rounded-full shrink-0">
-              V0.2.2
+              V0.3.3
             </span>
           </a>
 
@@ -495,7 +495,7 @@ export const TopBarAndBanner: React.FC<TopBarAndBannerProps> = ({
               <strong className="font-semibold text-slate-800">
                 纯本地离线整理工具：
               </strong>
-              零外部网络上传，不自动编造事实，原始图片保持 Byte-for-Byte 字节级无损一致。
+              零外部网络上传，不自动编造事实，原始图片与视频保持 Byte-for-Byte 字节级无损一致。
             </span>
           </div>
           <div className="text-slate-500">
